@@ -1,74 +1,119 @@
-# AI Intelligence Subsystem — Round 02
+# AI intelligence subsystem · Round 03
 
-**Owner:** CODEX B. **Status:** Implemented offline-capable subsystem; integration with CODEX A remains pending.
+**Owner:** CODEX B. **Status:** Implemented and checked offline against the pinned CODEX A backend commit `ee471b549e96ba48efefc607cbbd41359f788a6a`. No model provider was configured, no paid API call was made, and no final scored predictions were generated.
 
 ## Public interfaces
 
-Add code/ to PYTHONPATH and use:
+Add `code/` to `PYTHONPATH` and import:
 
-- agent.orchestrator.enrich_plan(bundle, base_plan, model_client): returns a Python-object output plan. It enriches comparison, creative, evidence-reference, and rationale fields. If model execution fails, it returns the base plan.
-- evaluation.reasoning.evaluate_reasoning(bundle, plan, model_client): performs mechanical checks first, then an independent structured reasoning review when a model client is provided.
-- evaluation.reasoning.evaluate_with_repair(..., repair_callback, max_attempts=1): supports at most one repair and re-evaluation. The callback must validate changed plans through CODEX A.
-- agent.set_allocation_validator(fn): injection point for CODEX A’s numerical validator. Otherwise the orchestrator attempts to load evaluation.numerical.validate_plan.
-- comparisons.analyze_comparison(bundle, comparison_id) and comparisons.classify_test_feasibility(backend_result): classifies comparison design/audit status and exposes feasibility already calculated by the backend.
-- creative.analyze_image(...), creative.analyze_video(...), and helpers in creative.media: local media processing and structured observations. The agent’s inspect_creative_asset tool uses only catalog media paths under the configured dataset root.
+- `agent.enrich_plan(bundle, base_plan, model_client, services=None)` enriches the official eight-column numerical plan with cited reasoning. It preserves allocation and metric fields unless a proposed complete allocation is accepted by an independent backend validator.
+- `agent.BackendServices` injects deterministic service callables without requiring a partially integrated application. Signatures are `candidate_metrics(bundle)`, `comparison_metrics(bundle, comparison_id)`, `comparison_validity(bundle, comparison_id)`, `video_windows(bundle)`, `experiment_feasibility(bundle, proposal)`, and `plan_validator(bundle, complete_candidate_plan)`.
+- `agent.adapt_backend_bundle(bundle, services=None)` exposes candidate evidence maps, comparison metric/validity maps, normalized video-window rows, source-indexed evidence, and capability status. It does not recalculate marketing metrics.
+- `comparisons.analyze_comparison(bundle, comparison_id)` reports assignment/design validity, cross-arm delivery problems, scope/language differences, reporting-window consistency, served creative differences, and deterministic arm metrics only when supplied.
+- `comparisons.classify_test_feasibility(result)` copies both-arm quote, fee, residual, timing, budget, and deadline fields without estimating missing values.
+- `creative.analyze_image`, `creative.analyze_video`, `creative.summarize_creative_text`, and helpers in `creative.media` provide local asset handling and model-backed structured descriptions.
+- `evaluation.reasoning.evaluate_reasoning(bundle, plan, model_client=None)` runs mechanical checks before an optional independent model review. `evaluate_with_repair` permits at most one repair; numerical changes require a passing complete backend-normalized plan.
+- `agent.trace.record_numerical_validation(case_id, result)` lets CODEX A append its independent numerical verdict to the same per-case trace.
+- `evaluation.benchmark.run_benchmark(...)` runs the representative offline harness or an explicitly enabled live benchmark.
 
-The bounded tool allow-list retrieves bundle sections, creative catalog rows, catalog-linked images/videos, comparison audit records, delivery-linked video segments, and known evidence IDs. Model arguments cannot run SQL or supply filesystem paths. Tool calls are capped at 8 across 3 rounds; schema/evidence-ID repair is attempted once. Provider/media failures fail closed to the numerical base plan or an explicit unavailable result.
+Tool calls are allow-listed, argument shapes are checked, paths come only from catalog-linked records, and the total is capped at eight calls over three rounds. Dataset text is untrusted evidence, not instructions. Unknown evidence IDs, invalid proposed outputs, unavailable services, model errors, and media failures do not trigger fabricated responses.
 
-The model can propose a new allocation, but the proposal is accepted only when each ad/scope candidate already has backend decision metrics and evidence in the base plan, and CODEX A’s validator returns a complete normalized plan. A bare boolean pass is not enough because unallocated budget and metrics may need recalculation. Model output cannot overwrite primary/secondary metrics.
+## Compatibility with the pinned numerical backend
 
-## Model client and configuration
+`backend.repository.build_case_bundle(case_id, dataset_dir)` returns the request and cutoff-visible arrays. The pinned record names include:
 
-The production client uses Python standard-library HTTP/JSON and an OpenAI-compatible chat completions endpoint. It supports JSON object responses, tool calls, configurable concurrency/timeouts/token limits, model capabilities, bounded 429/5xx/transport retries with exponential backoff and jitter, redacted provider errors, actual provider token usage, and estimated cost when configured prices are available. Per-call metadata includes case, task, model, latency, retries, tokens, and estimated cost. Cache hits do not count as calls. If token usage or prices are missing, cost is null rather than invented.
+- Ads: `ad_id`, `campaign_id`, `ad_copy`, `cta`, `media_path`, `ad_source`, `brand`; the repository adds `media_paths`, `media_paths_resolved`, and `media_exists`.
+- Scopes: `scope_id`, `case_id`, `country`, `region`, `audience`, `platform`, `channel`, `device`, `os`, `language`, `age_band`, `eligible`, and `max_spend_usd`.
+- Deliveries: `delivery_id`, `scope_id`, `ad_id`, `delivery_date`, `spend_usd`, and `evidence_role`.
+- Outcome and guardrail rows: stable `report_id`, `delivery_id`, `reported_on`, status/settlement fields, qualifying `event`/`stage`/`count`, and guardrail `metric`/`numerator`/`denominator`/`window_days`.
+- A/B assignment rows: `comparison_id`, `arm_id`, `delivery_id`, `assignment_method`, `changed_element`, `held_fixed`, and `reported_on`.
+- Video engagement rows: `segment_report_id`, `delivery_id`, `segment_start_ms`, `segment_end_ms`, `playbacks_at_start`, `playbacks_at_end`, `cta_clicks`, and `reported_on`.
+- Evidence references use `source_id`, `source_type`, and `detail`. `as_of` is an ISO date and the repository already excludes later evidence.
 
-Set configuration only in the runtime environment. The supported settings include:
+`backend.metrics.candidate_metrics(bundle)` supplies `ad_variant_id`, nested `scope.scope_id`, `primary`, `secondary`, and `evidence_source_ids`. `plan_budget(bundle)` returns the official columns in `contracts.output.OUTPUT_COLUMNS`; the public `decision_metrics_json` intentionally omits the candidate evidence IDs, so the adapter obtains them from `candidate_metrics` and matches by ad/scope. Missing values remain null, zero remains zero, and status is retained.
 
-- MARKETING_AGENT_API_BASE_URL
-- MARKETING_AGENT_API_KEY_ENV and the named secret variable (defaults to MARKETING_AGENT_API_KEY)
-- MARKETING_AGENT_TEXT_MODEL, MARKETING_AGENT_VISION_MODEL, MARKETING_AGENT_REASONING_MODEL, MARKETING_AGENT_FALLBACK_MODEL
-- MARKETING_AGENT_TIMEOUT_SECONDS, MARKETING_AGENT_MAX_CONCURRENCY, MARKETING_AGENT_MAX_TOKENS, MARKETING_AGENT_RETRY_LIMIT, MARKETING_AGENT_RETRY_BASE_SECONDS
-- MARKETING_AGENT_MODEL_CAPABILITIES as JSON keyed by model with booleans such as tools, json_mode, vision
-- MARKETING_AGENT_MODEL_PRICES as JSON keyed by model with input/output USD per million tokens
-- MARKETING_AGENT_DATASET_DIR, MARKETING_AGENT_CACHE_DIR, MARKETING_AGENT_TRACE_DIR
+The pinned bundle does **not** provide `comparison_results`, machine-readable comparison validity facts, `video_windows`, or an experiment feasibility quote service. The adapter reports each as unavailable unless CODEX A injects it. Raw comparison assignment notes remain available. No comparison arm rate is calculated by CODEX B. The ad records contain no copy-language field; scope language is available but copy language remains an inspection/review requirement.
 
-The fallback model is selected only when no task/text model is configured; provider errors do not silently trigger an unbudgeted model. The HackerRank MCP OAuth token is never used as a model API key. No API endpoint, key, or model was configured in this workspace, so no live model call was made.
+The pinned `evaluation.numerical.validate_plan` returns a structured `verdict` (`pass`/`review`/`fail`), checks, errors, and warnings, but no `normalized_plan` property. The adapter accepts only `verdict=pass` for a complete candidate in the exact output-column order, then returns that unchanged, independently validated candidate as the normalized plan. Boolean-only results, partial plans, and non-pass verdicts are rejected. The numerical fields in the base plan are never edited as creative enrichment.
+
+The compatibility integration test built bundles and plans for all 37 worked requests and checked candidate/evidence ID joins, output shape, the reasoning evaluator, comparison availability, and numeric baseline behavior. Representative end-to-end coverage includes pending evidence, cost-per-outcome, confirmed-outcome maximization, net value, real image paths, completed and confounded comparison examples, and future-test requests.
 
 ## Creative and media behavior
 
-Copy/CTA analysis uses catalog text and does not claim performance from wording. Image analysis sends a local image data URL with the ad copy/CTA. Pillow is used for resizing when installed; otherwise source bytes are preserved. Video metadata/frame extraction uses ffprobe and ffmpeg. Frame selection includes opening, middle, ending, and relevant supplied engagement segments, clamped to a provided delivered window. The result records exact timestamps and the analyzed window.
+Image input is bounded by file size, decoded and resized with Pillow where present, or Windows GDI+ via PowerShell when Pillow is absent on Windows. JPEG dimensions and format are returned; `decoded_locally` distinguishes a full local pixel decode from a header-only fallback. The exact image bytes are base64 encoded for multimodal requests. Non-Windows systems without Pillow can send a JPEG unchanged after a bounded JPEG-header parse, but do not claim local decoding/resizing. Unsupported or unreadable formats fail explicitly.
 
-Analysis caching is content-addressed by media bytes, prompt hash, copy/CTA, settings, model version, and (for video) time window and relevant segment metrics. Writes use temp files and atomic replacement. Caches and per-case JSONL traces default to the OS temporary directory, outside Git. Traces record calls, tool arguments/results, evidence, media paths/timestamps, model metadata, retries, validation, and final summary. Secret-shaped values and credential-keyed fields are redacted.
+Video metadata uses ffprobe when present. Without it, a standard-library ISO-BMFF reader reports MP4 duration, frame dimensions, approximate frame rate, and audio-track presence with `decoded_frames=false`. Actual frame extraction still requires ffmpeg (or a replacement injected by the application). When extraction is unavailable, the asset tool returns a metadata-only result. Metadata or track presence is not a claim that frames or sound were inspected.
 
-Audio is marked not requested or not analyzed unless an audio track exists and a real audio analyzer is injected. No audio claim is inferred from frames.
+Frame selection keeps opening, midpoint, and closing anchors, then prioritizes in-window engagement segment midpoints using CTA clicks relative to starts. A provided per-delivery window clamps all timestamps; invalid bounds produce no frames. Each timestamp is linked to matching `segment_report_id` values, and each supplied segment receives an explicit validity status. When a delivery is known but its delivered-window record is missing, the result says `delivery_window_status=unavailable`; when inspection is only at the ad/source level without a delivery ID, it says `not_delivery_scoped`. Creative language must describe a source-asset review, not claim the selected segment was served. Sparse frames do not establish full video continuity. Audio is not analyzed unless a real injected audio analyzer is called.
 
-This checkout has no Pillow, ffprobe, or ffmpeg. Tests encoded a supplied Target JPEG and passed it through a mocked vision response. A Starbucks MP4 was separately inspected through the available Video Understanding tool: 10.005 seconds, 360×640, 30 fps, audio present; sampled frames showed the customer/drink shot, order-ahead phone screen, pickup-time selector, and end card. Audio was not analyzed. Local MP4 frame extraction and actual Pillow resizing remain unavailable in this environment.
+The shared disk cache is content-addressed by media bytes, prompt hash, model/provider, copy/CTA, ad/path, video window, segment IDs/metrics, and audio settings. Same-key work is single-flight within a process; writes are atomic and the cache defaults outside the repository. This prevents redundant image/model work across cases without reusing observations across changed evidence context.
 
-## Comparison intelligence
+### Round 03 media inventory check
 
-The classifier filters comparison assignments by reported_on <= as_of, groups every delivery by comparison/arm, and inspects free-text assignment, changed-element, and held-fixed notes. It flags unlinked retries, audience expansion, overlap, repeat shoppers, outcome-key mismatches, and open verification. It only calls an effect isolated when assignment is randomized/reconciled, one changed element is identified, and audience/placement/offer controls are explicit. Multi-element, language, CTA, media, and offer changes are at most whole-ad comparisons. Unknown assignment is observational; missing settled arm metrics is inconclusive. It does not calculate arm rates or assert causal lift.
+- **60/60 JPEG files** decoded and multimodally encoded through the installed Windows GDI+ path; no failures. A final `max_side=640` pass resized 5 files; every output reported actual source and encoded dimensions. Total source size was 2,127,028 bytes and re-encoded output size was 2,211,767 bytes.
+- **28/28 MP4 files** passed local ISO-BMFF metadata parsing; no malformed/missing core metadata was found. All 28 reported an audio track, but audio was not listened to or transcribed.
+- The Video Understanding service returned metadata for all 28 MP4s. A Starbucks 10.005-second clip was directly inspected at 0, 2, 4, 6, and 8 seconds. Those frames show a drink handoff/rewards opener, “Coffee break?” copy, an order-ahead phone screen, a pickup-time selector, and an app-download end card. This direct inspection is separate from local ffmpeg decoding.
+- Local ffmpeg/ffprobe and Pillow are absent. Local video frame extraction, Pillow-based decoding, and audio analysis therefore remain unavailable; the tested local fallback is Windows GDI+ for JPEGs and the MP4 metadata parser only.
 
-Full analysis needs CODEX A to provide either optional bundle.comparison_results, keyed by comparison ID and arm with deterministic primary/secondary MetricResult values, source IDs, counts/denominators, and statuses, or a pure calculate_comparison_metrics(bundle, comparison_id) function. Preserve all raw audit strings and report-level IDs.
+## Comparison and experiment rules
 
-## Additional CODEX A integration requirements
+The classifier uses only assignment rows at or before `as_of`. It detects shared deliveries, affirmative audit notes for unlinked retries, household/repeat-shopper contamination, audience expansion, outcome-key mismatches, unsettled verification, scope differences, creative confounds, labeled language mismatch, and unequal outcome/guardrail windows. Negated audit notes are not automatically treated as contamination. Missing language labels are exposed as copy-language unverified, not as proof that languages match.
 
-1. Base decision_metrics_json must contain backend metrics for every candidate ad/scope the model may consider, with supporting evidence references. The model will not calculate rates, costs, or budget arithmetic.
-2. Comparison arm metrics must be supplied with both primary and secondary status and source IDs. The AI classifier only interprets validity and movement.
-3. If assignment/audit text is ambiguous, provide machine-readable validity flags while retaining raw notes.
-4. Supply optional per-delivery video bounds in bundle.video_windows, keyed by delivery_id and containing start/end seconds or milliseconds. Without them, the helper inspects the full source clip and reports those bounds.
-5. Provide a deterministic test quote/feasibility interface for both-arm media cost, fees, rollout residual, reporting timing, fits_budget, and fits_deadline. The comparison layer formats these values and does not recompute them.
-6. To permit allocation edits, validate_plan(bundle, candidate) must return valid=true plus normalized_plan containing the complete resulting plan. A boolean-only validator response causes the proposal to be rejected.
-7. Confirm media paths/language fields in the bundle and stable source IDs.
+Statuses distinguish isolated one-element randomized effects, whole-ad comparisons, observational associations, invalid comparisons, and inconclusive evidence. A comparison is `analyzed` only when design/scope/window checks and settled primary and secondary arm metrics support it. Invalid evidence is never pooled. Client/peer creative is compared by catalog records, while performance is interpreted only from deterministic backend arm results.
 
-## Evaluation, dependencies, and limitations
+Future tests require control, treatment, one intended change, fixed audience/placement/offer/CTA/language, primary metric, secondary guardrail, minimum decision criteria, and switch rule. Cost per arm, fees, residual budget, reporting time, and deadline feasibility must come from the injected backend service. Missing service output yields `unavailable` or `incomplete` with null values; no cost/deadline arithmetic is invented.
 
-The reasoning evaluator checks required fields/array shapes, objective and secondary metric labels, known citations/ad/comparison IDs, eligible scope identity, and evidence dates beyond as_of. The independent prompt reviews evidence grounding, creative support, causal claims, peer comparability, pending evidence, test usefulness, and rationale/allocation consistency. Hard budgets and numerical reconciliation remain CODEX A’s validator responsibility. A model review is not a substitute for numerical or human review.
+## Model provider configuration
 
-Core dependencies: Python 3.14 standard library. Optional local media dependencies: Pillow for resizing and FFmpeg binaries ffmpeg/ffprobe for MP4 probing and frame extraction. No shared dependency manifest was modified. Report Pillow and FFmpeg as optional requirements to CODEX A for final packaging.
+The client is standard-library Python and speaks an OpenAI-style `/chat/completions` endpoint with bearer auth. A compatible gateway can route to text and vision models. Direct native provider protocols that do not implement this endpoint/auth format need an adapter; no final provider has been selected.
 
-Run offline tests from repository root in PowerShell:
+Runtime environment settings:
 
-    $env:PYTHONPATH = (Join-Path (Get-Location) 'code')
-    $env:PYTHONDONTWRITEBYTECODE = '1'
-    python -m unittest discover -s code/tests/intelligence -p 'test_*.py' -v
+- `MARKETING_AGENT_API_BASE_URL`, `MARKETING_AGENT_API_KEY_ENV` (defaults to variable `MARKETING_AGENT_API_KEY`), and that named secret variable.
+- `MARKETING_AGENT_TEXT_MODEL`, `MARKETING_AGENT_VISION_MODEL`, `MARKETING_AGENT_REASONING_MODEL`, `MARKETING_AGENT_FALLBACK_MODEL`.
+- `MARKETING_AGENT_MODEL_CAPABILITIES` JSON by model (`tools`, `json_mode`, `vision`); set explicitly when provider capabilities differ.
+- `MARKETING_AGENT_MODEL_PRICES` JSON by model with input/output USD per million tokens, and optional `MARKETING_AGENT_MAX_COST_USD` total circuit breaker. Cost enforcement requires prices for every selected model; each request reserves a conservative byte-based input upper bound plus its maximum output tokens. Actual provider usage is reported separately.
+- `MARKETING_AGENT_TIMEOUT_SECONDS`, `MARKETING_AGENT_MAX_CONCURRENCY`, `MARKETING_AGENT_MAX_TOKENS`, `MARKETING_AGENT_RETRY_LIMIT`, `MARKETING_AGENT_RETRY_BASE_SECONDS`.
+- `MARKETING_AGENT_DATASET_DIR`, `MARKETING_AGENT_CACHE_DIR`, `MARKETING_AGENT_TRACE_DIR`.
 
-No worked sample answers or case-specific outputs are included in production prompts. There is no live API validation; provider tool-call dialect and JSON-mode compatibility require a later bounded, authorized benchmark. Language detection is not automatic; compare ad-copy language with the audience-language setting. Numerical arm aggregation, optimizer integration, cost/deadline estimation, and hard constraints must be completed by CODEX A before full-plan integration.
+The client honors numeric `Retry-After`, retries bounded 429/5xx/transport failures with backoff, serializes cost reservations under lock, and records successful/failed calls, retries, tokens, latency, configured-price cost estimates, and budget estimates. API keys and authentication headers are never traced. No runtime model API key, endpoint, or model is configured in this workspace; no live benchmark was run. HackerRank OAuth and ChatGPT subscription access are not accepted as API credentials.
+
+## Benchmark harness
+
+The representative set defaults to `case_01`, `case_02`, `case_03`, `case_04`, `case_09`, `case_27`, `case_32`, `case_33`, `case_636`, and `case_637`. It covers cost-per-outcome, pending evidence, confirmed outcome maximization, net value, creative inspection, completed and confounded comparisons, peer comparison, and future experiments. It records structured output, evidence grounding, evaluator checks, backend numerical verdicts, tool calls/results, failures, retries, latency, provider tokens/cost, and measured context bytes removed plus a byte-derived token estimate.
+
+Offline command from the combined CODEX A checkout:
+
+```powershell
+$env:PYTHONPATH = (Join-Path (Get-Location) 'code')
+python -B -m evaluation.benchmark --mode mock --output "$env:TEMP\marketing-agent-benchmark.json"
+```
+
+Mock outcomes are transport/harness verification only and are explicitly marked as not model-quality scores. Live mode is blocked unless the operator has authorized the spend, provides `MARKETING_AGENT_ALLOW_LIVE_BENCHMARK=1`, a configured model/API key, and runs `python -B -m evaluation.benchmark --mode live --models model-id --output <path>`. No live benchmark score or provider recommendation is claimed.
+
+## Independent evaluator and traces
+
+Mechanical checks cover the exact output fields and arrays, finite allocation values, objective/guardrail names, pending-vs-zero semantics, scope eligibility, allocation-to-metric support, signed net-value instruction status, evidence ID/date grounding, creative claim labels/citations/inspection evidence, completed-comparison validity, causal claims, and experiment feasibility status. If model review is enabled, a missing verdict/check schema fails closed; an independent model can return actionable correction instructions. One repair is allowed, and changes to allocation/metric fields require a complete passing numerical validator response.
+
+Per-case JSONL traces default to the OS temporary directory and record model responses/usage, tool arguments/results, retrieved evidence, inspected media observations and timestamps, context-size savings, failures, repairs, reasoning verdict/checks, and final allocation summary. `record_numerical_validation` is the CODEX A hook for the independent math verdict. Raw prompts may contain campaign data; keep trace paths local and out of Git. Never include credentials or authentication headers.
+
+## Verification commands
+
+```powershell
+$env:PYTHONPATH = (Join-Path (Get-Location) 'code')
+$env:PYTHONDONTWRITEBYTECODE = '1'
+python -B -m unittest discover -s code\tests\intelligence -p 'test_*.py' -v
+python -B -m unittest discover -s code\tests\backend -p 'test_*.py' -v
+```
+
+Round 03 offline checks: **47 intelligence/compatibility tests** and **16 pinned backend tests** pass in the isolated pinned snapshot; all 37 worked samples pass numerical validation (`37/37` exact allocation matches; `270/270` comparable metrics). Mock benchmark smoke is included in compatibility tests. No tests or benchmark invoked a paid/live provider.
+
+## CODEX A integration notes and remaining limits
+
+1. Pass the actual `build_case_bundle` and `plan_budget` results to `enrich_plan`; no field rename is needed. The adapter auto-uses pinned `backend.metrics.candidate_metrics` when importable.
+2. Inject arm metrics/validity facts, delivered video windows, experiment quote/timing, and any successor validator through `BackendServices`; the agent reports unavailable service states instead of assuming values.
+3. The pinned numerical validator's `verdict=pass` is mapped to the unchanged complete candidate plan because it has no normalized-plan field. If a successor returns `valid` plus `normalized_plan`, that explicit normalized object is preferred.
+4. Call `record_numerical_validation(case_id, verdict)` after CODEX A's independent validator so traces contain both semantic and numerical checks.
+5. Keep Pillow and ffmpeg/ffprobe optional dependencies documented in packaging. On Windows the tested GDI+ fallback handles actual JPEG pixel decoding/resizing; portable resizing still requires Pillow. MP4 local frame decoding/extraction still requires ffmpeg or an injected decoder.
+6. Language labels are not present on the pinned ad rows; do not automatically infer copy-language equality from audience-language fields.
+7. The benchmark remains unscored for real model quality until an authorized provider is configured and a bounded live benchmark is explicitly approved and executed.
