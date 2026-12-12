@@ -8,11 +8,22 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.secrets/
+secrets/
+credentials.*
+api_key*
+api_keys.*
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Challenge development transcript and trace exports
 /log.txt
 /agent-trace/
 /agent-trace.zip
+/raw-traces/
+*.jsonl
 
 # Generated submission artifacts
 /output.csv
