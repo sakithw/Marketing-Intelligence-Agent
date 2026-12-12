@@ -68,6 +68,10 @@ output/checkpoint path before considering a full run. The CLI refuses to
 overwrite the kickoff `dataset/output.csv` template or generate root
 `output.csv` through a development command.
 
+For the constrained Gemini Free Tier configuration and one-case live pilot,
+see `docs/GEMINI_FREE_ONLY.md`. A live request is blocked unless the project is
+explicitly confirmed as Free tier and its project-specific request rate is set.
+
 See `docs/BACKEND_HANDOFF.md` and `docs/INTEGRATION_HANDOFF.md` for the data
 contracts, evaluators, batch recovery behavior, known limitations, and current
 official output-contract discrepancy.

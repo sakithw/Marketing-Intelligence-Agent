@@ -65,6 +65,16 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         errors.append("Retry limit must be nonnegative and repair limit must be 0 or 1.")
     if config.rate_limit_rps < 0:
         errors.append("Rate limit must be nonnegative.")
+    if config.free_only:
+        from agent.model_client import GEMINI_FREE_MODEL, GEMINI_OPENAI_BASE_URL
+        if not config.free_tier_confirmed:
+            errors.append("FREE_ONLY requires MARKETING_AGENT_FREE_TIER_CONFIRMED=true after confirming the Google AI Studio project is on Free tier; no provider call is allowed otherwise.")
+        if config.base_url.rstrip("/") != GEMINI_OPENAI_BASE_URL or config.api_key_env != "GEMINI_API_KEY":
+            errors.append("FREE_ONLY allows only the Gemini OpenAI-compatible endpoint and GEMINI_API_KEY.")
+        if any(model != GEMINI_FREE_MODEL for model in (config.text_model, config.reasoning_model, config.vision_model)) or config.fallback_model:
+            errors.append("FREE_ONLY allows only gemini-3.8-flash for all tasks and requires fallback models to be disabled.")
+        if config.rate_limit_rps <= 0:
+            errors.append("Set MARKETING_AGENT_RATE_LIMIT_RPS to a positive value within this project's verified Free tier limit.")
     try:
         capability_map = json.loads(values.get("MARKETING_AGENT_MODEL_CAPABILITIES", "{}"))
         if not isinstance(capability_map, dict):
@@ -72,6 +82,8 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
     except (TypeError, ValueError):
         capability_map = {}
         errors.append("MARKETING_AGENT_MODEL_CAPABILITIES must be a JSON object keyed by model name.")
+    if config.free_only and not capability_map:
+        capability_map = dict(config.capabilities)
     reasoning_model = config.model_for("reasoning")
     vision_model = config.model_for("image")
     if capability_map:

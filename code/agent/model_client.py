@@ -14,6 +14,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_FREE_MODEL = "gemini-3.8-flash"
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     base_url: str = "https://api.openai.com/v1"
@@ -32,10 +36,14 @@ class ModelConfig:
     capabilities: Mapping[str, Mapping[str, bool]] = field(default_factory=dict)
     fallback_model: str = ""
     max_cost_usd: Decimal | None = None
+    free_only: bool = False
+    free_tier_confirmed: bool = False
 
     @classmethod
     def from_env(cls, env=None):
         values = os.environ if env is None else env
+        free_only = _enabled(values.get("MARKETING_AGENT_FREE_ONLY", values.get("FREE_ONLY")))
+        default_model = GEMINI_FREE_MODEL if free_only else ""
         try:
             prices = {name: (Decimal(str(price[0])), Decimal(str(price[1])))
                       for name, price in json.loads(values.get("MARKETING_AGENT_MODEL_PRICES", "{}")).items()}
@@ -45,6 +53,11 @@ class ModelConfig:
             capabilities = json.loads(values.get("MARKETING_AGENT_MODEL_CAPABILITIES", "{}"))
         except ValueError:
             capabilities = {}
+        if not isinstance(capabilities, dict):
+            capabilities = {}
+        if free_only:
+            capabilities.setdefault(GEMINI_FREE_MODEL, {"tools": True, "json_mode": True, "vision": True})
+            prices.setdefault(GEMINI_FREE_MODEL, (Decimal("0"), Decimal("0")))
         try:
             cost_limit = Decimal(values["MARKETING_AGENT_MAX_COST_USD"]) if values.get("MARKETING_AGENT_MAX_COST_USD") else None
             if cost_limit is not None and (not cost_limit.is_finite() or cost_limit < 0): cost_limit = None
@@ -52,11 +65,11 @@ class ModelConfig:
             cost_limit = None
         repair_limit = _int_or_none(values.get("MARKETING_AGENT_REPAIR_LIMIT"))
         return cls(
-            base_url=values.get("MARKETING_AGENT_API_BASE_URL", cls.base_url).rstrip("/"),
-            api_key_env=values.get("MARKETING_AGENT_API_KEY_ENV", cls.api_key_env),
-            text_model=values.get("MARKETING_AGENT_TEXT_MODEL", ""),
-            vision_model=values.get("MARKETING_AGENT_VISION_MODEL", ""),
-            reasoning_model=values.get("MARKETING_AGENT_REASONING_MODEL", ""),
+            base_url=values.get("MARKETING_AGENT_API_BASE_URL", GEMINI_OPENAI_BASE_URL if free_only else cls.base_url).rstrip("/"),
+            api_key_env=values.get("MARKETING_AGENT_API_KEY_ENV", "GEMINI_API_KEY" if free_only else cls.api_key_env),
+            text_model=values.get("MARKETING_AGENT_TEXT_MODEL", default_model),
+            vision_model=values.get("MARKETING_AGENT_VISION_MODEL", default_model),
+            reasoning_model=values.get("MARKETING_AGENT_REASONING_MODEL", default_model),
             timeout_seconds=_num(values.get("MARKETING_AGENT_TIMEOUT_SECONDS"), 45.0),
             max_concurrency=_int(values.get("MARKETING_AGENT_MAX_CONCURRENCY"), 3),
             rate_limit_rps=max(0.0, _num(values.get("MARKETING_AGENT_RATE_LIMIT_RPS"), 0.0)),
@@ -68,6 +81,8 @@ class ModelConfig:
             capabilities=capabilities if isinstance(capabilities, dict) else {},
             fallback_model=values.get("MARKETING_AGENT_FALLBACK_MODEL", ""),
             max_cost_usd=cost_limit,
+            free_only=free_only,
+            free_tier_confirmed=_enabled(values.get("MARKETING_AGENT_FREE_TIER_CONFIRMED")),
         )
 
     def model_for(self, task):
@@ -90,6 +105,10 @@ class ModelResponse:
     latency_ms: int = 0
     retry_count: int = 0
     raw_metadata: dict[str, Any] = field(default_factory=dict)
+    total_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    unaccounted_tokens: int | None = None
+    reported_token_delta: int | None = None
 
     def json_object(self):
         text = self.content.strip(); fence = chr(96) * 3
@@ -122,6 +141,8 @@ class ModelClient:
     def complete(self, messages, *, task="text", model=None, tools=None, response_format=None, max_tokens=None, case_id=None):
         selected_model = model or self.config.model_for(task)
         if not selected_model: raise ModelAPIError("No model configured")
+        if self.config.free_only:
+            self._enforce_free_only(selected_model)
         key = os.environ.get(self.config.api_key_env, "")
         if not key: raise ModelAPIError("Missing configured API key environment variable")
         output_limit = max_tokens or self.config.max_tokens
@@ -142,6 +163,9 @@ class ModelClient:
                     self._finish_budget(reservation, result.estimated_cost_usd)
                     self._record({"case_id": case_id, "task": task, "model": result.model,
                                   "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                                  "total_tokens": result.total_tokens, "reasoning_tokens": result.reasoning_tokens,
+                                  "unaccounted_tokens": result.unaccounted_tokens,
+                                  "reported_token_delta": result.reported_token_delta,
                                   "estimated_cost_usd": result.estimated_cost_usd, "latency_ms": result.latency_ms,
                                   "retry_count": retries, "attempts": retries + 1, "failed": False,
                                   "budget_reserve_usd": str(reservation) if reservation is not None else None})
@@ -184,21 +208,33 @@ class ModelClient:
         by_model = {}
         for row in rows:
             model = row["model"]
-            item = by_model.setdefault(model, {"calls": 0, "failed_calls": 0, "retry_attempts": 0, "input_tokens": [], "output_tokens": [], "costs": []})
+            item = by_model.setdefault(model, {"calls": 0, "failed_calls": 0, "retry_attempts": 0, "input_tokens": [], "output_tokens": [], "total_tokens": [], "reasoning_tokens": [], "unaccounted_tokens": [], "reported_token_delta": [], "costs": []})
             item["calls"] += 1; item["failed_calls"] += int(bool(row.get("failed"))); item["retry_attempts"] += int(row.get("retry_count", 0))
             item["input_tokens"].append(None if row.get("failed") else row["input_tokens"])
             item["output_tokens"].append(None if row.get("failed") else row["output_tokens"])
+            fallback_total = row.get("input_tokens") + row.get("output_tokens") if row.get("input_tokens") is not None and row.get("output_tokens") is not None else None
+            item["total_tokens"].append(None if row.get("failed") else row.get("total_tokens") if row.get("total_tokens") is not None else fallback_total)
+            item["reasoning_tokens"].append(None if row.get("failed") else row.get("reasoning_tokens"))
+            item["unaccounted_tokens"].append(None if row.get("failed") else row.get("unaccounted_tokens"))
+            item["reported_token_delta"].append(None if row.get("failed") else row.get("reported_token_delta"))
             item["costs"].append(None if row.get("failed") else row["estimated_cost_usd"])
         for item in by_model.values():
-            item["input_tokens"] = _total(item.pop("input_tokens")); item["output_tokens"] = _total(item.pop("output_tokens"))
+            for key in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "unaccounted_tokens", "reported_token_delta"):
+                item[key] = _total(item.pop(key))
             values = item.pop("costs")
             item["estimated_cost_usd"] = str(sum((Decimal(value) for value in values), Decimal(0))) if values and all(value is not None for value in values) else None
         requests = request_count or len({row["case_id"] for row in rows if row.get("case_id") is not None})
         input_tokens = _sum(successful, "input_tokens"); output_tokens = _sum(successful, "output_tokens")
+        total_tokens = _sum_reported_total(successful)
+        reasoning_tokens = _sum(successful, "reasoning_tokens")
+        unaccounted_tokens = _sum(successful, "unaccounted_tokens")
+        reported_token_delta = _sum(successful, "reported_token_delta")
         return {"calls": len(rows), "successful_calls": len(successful), "failed_calls": len(rows) - len(successful),
                 "retry_attempts": sum(int(row.get("retry_count", 0)) for row in rows), "attempts": sum(int(row.get("attempts", 1)) for row in rows),
                 "requests": requests, "records": rows, "by_model": by_model, "input_tokens": input_tokens,
-                "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens if input_tokens is not None and output_tokens is not None else None,
+                "output_tokens": output_tokens, "total_tokens": total_tokens,
+                "reasoning_tokens": reasoning_tokens, "unaccounted_tokens": unaccounted_tokens,
+                "reported_token_delta": reported_token_delta,
                 "average_input_tokens_per_request": input_tokens / requests if input_tokens is not None and requests else None,
                 "average_output_tokens_per_request": output_tokens / requests if output_tokens is not None and requests else None,
                 "estimated_cost_usd": cost, "estimated_cost_per_request_usd": str(Decimal(cost) / requests) if cost is not None and requests else None,
@@ -208,6 +244,21 @@ class ModelClient:
     def _url(self):
         base = self.config.base_url.rstrip("/")
         return base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+    def _enforce_free_only(self, selected_model):
+        if not self.config.free_tier_confirmed:
+            raise ModelAPIError("FREE_ONLY requires confirmation that this Gemini API project is on the Free tier; no request was sent")
+        if self.config.base_url.rstrip("/") != GEMINI_OPENAI_BASE_URL or self.config.api_key_env != "GEMINI_API_KEY":
+            raise ModelAPIError("FREE_ONLY permits only Google's Gemini OpenAI-compatible endpoint and GEMINI_API_KEY; no request was sent")
+        if selected_model != GEMINI_FREE_MODEL or self.config.fallback_model:
+            raise ModelAPIError("FREE_ONLY permits only gemini-3.8-flash and disables all model fallbacks; no request was sent")
+        if not self.config.rate_limit_rps > 0:
+            raise ModelAPIError("FREE_ONLY requires a project-verified positive request rate; no request was sent")
+        prices = self.config.prices_per_million.get(GEMINI_FREE_MODEL)
+        if prices is None or len(prices) != 2 or any(value != 0 for value in prices):
+            raise ModelAPIError("FREE_ONLY requires the verified free-tier zero-price model entry; no request was sent")
+        if self.config.model_for("text") != GEMINI_FREE_MODEL or self.config.model_for("reasoning") != GEMINI_FREE_MODEL or self.config.model_for("image") != GEMINI_FREE_MODEL:
+            raise ModelAPIError("FREE_ONLY requires gemini-3.8-flash for text, reasoning, and image tasks; no request was sent")
 
     def _reserve_budget(self, model, body, max_tokens):
         limit = self.config.max_cost_usd
@@ -250,11 +301,29 @@ class ModelClient:
         usage = payload.get("usage") or {}
         input_tokens = _int_or_none(usage.get("prompt_tokens", usage.get("input_tokens")))
         output_tokens = _int_or_none(usage.get("completion_tokens", usage.get("output_tokens")))
+        reported_total = _int_or_none(usage.get("total_tokens", usage.get("totalTokenCount")))
+        completion_details = usage.get("completion_tokens_details") or {}
+        reasoning_tokens = _int_or_none(completion_details.get("reasoning_tokens", completion_details.get("thinking_tokens")))
+        accounted = input_tokens + output_tokens if input_tokens is not None and output_tokens is not None else None
+        token_delta = reported_total - accounted if reported_total is not None and accounted is not None else None
+        unaccounted_tokens = token_delta
+        if token_delta not in (None, 0) and reasoning_tokens is not None and reported_total == accounted + reasoning_tokens:
+            unaccounted_tokens = 0
         actual_model = str(payload.get("model", requested_model)); prices = self.config.prices_per_million.get(actual_model, self.config.prices_per_million.get(requested_model))
-        cost = str((prices[0] * input_tokens + prices[1] * output_tokens) / Decimal(1_000_000)) if prices and input_tokens is not None and output_tokens is not None else None
+        billable_output = output_tokens
+        if token_delta not in (None, 0):
+            if reasoning_tokens is not None and reported_total == accounted + reasoning_tokens:
+                billable_output = output_tokens + reasoning_tokens
+            else:
+                billable_output = None
+        cost = str((prices[0] * input_tokens + prices[1] * billable_output) / Decimal(1_000_000)) if prices and input_tokens is not None and billable_output is not None else None
+        if self.config.free_only and prices == (Decimal("0"), Decimal("0")):
+            cost = "0"
         return ModelResponse(str(content), calls, actual_model, input_tokens, output_tokens, cost,
                              round((time.monotonic() - start) * 1000), retries,
-                             {"finish_reason": choice.get("finish_reason"), "provider_id": payload.get("id")})
+                             {"finish_reason": choice.get("finish_reason"), "provider_id": payload.get("id")},
+                             total_tokens=reported_total, reasoning_tokens=reasoning_tokens,
+                             unaccounted_tokens=unaccounted_tokens, reported_token_delta=token_delta)
 
 
 class MockModelClient:
@@ -290,6 +359,10 @@ def _nonnegative_int(value, default):
         return default
 
 
+def _enabled(value):
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _num(value, default):
     try:
         parsed = float(value); return parsed if parsed > 0 else default
@@ -303,6 +376,16 @@ def _int_or_none(value):
 
 def _sum(rows, key):
     values = [row.get(key) for row in rows]
+    return sum(values) if values and all(value is not None for value in values) else 0 if not values else None
+
+
+def _sum_reported_total(rows):
+    values = []
+    for row in rows:
+        total = row.get("total_tokens")
+        if total is None and row.get("input_tokens") is not None and row.get("output_tokens") is not None:
+            total = row["input_tokens"] + row["output_tokens"]
+        values.append(total)
     return sum(values) if values and all(value is not None for value in values) else 0 if not values else None
 
 

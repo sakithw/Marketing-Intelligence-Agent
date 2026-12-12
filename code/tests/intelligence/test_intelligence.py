@@ -5,13 +5,14 @@ from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-from agent.model_client import ModelClient,ModelConfig,ModelAPIError,ModelResponse,MockModelClient
+from agent.model_client import ModelClient,ModelConfig,ModelAPIError,ModelResponse,MockModelClient,GEMINI_FREE_MODEL,GEMINI_OPENAI_BASE_URL
 from agent.orchestrator import enrich_plan,set_allocation_validator,_tool
 from agent.trace import TraceRecorder
 from comparisons.analysis import analyze_comparison,classify_test_feasibility
 from creative.cache import AnalysisCache
 from creative.media import MediaUnavailable,encode_image,select_video_timestamps,probe_video
 from evaluation.reasoning import evaluate_reasoning,evaluate_with_repair
+from main import validate_runtime_config
 
 class Response:
  def __init__(self,data,status=200): self.data=data; self.status=status
@@ -82,6 +83,74 @@ class ModelClientTests(unittest.TestCase):
   c=ModelClient(ModelConfig(api_key_env='MISSING_TEST_KEY',text_model='m'),opener=lambda *a,**k:self.fail('network must not run'))
   with patch.dict(os.environ,{},clear=True):
    with self.assertRaises(ModelAPIError): c.complete([])
+ def test_free_only_gemini_defaults_and_key_config(self):
+  config=ModelConfig.from_env({'FREE_ONLY':'true'})
+  self.assertTrue(config.free_only); self.assertEqual(config.base_url,GEMINI_OPENAI_BASE_URL)
+  self.assertEqual(config.api_key_env,'GEMINI_API_KEY')
+  self.assertEqual({config.text_model,config.reasoning_model,config.vision_model},{GEMINI_FREE_MODEL})
+  self.assertEqual(config.prices_per_million[GEMINI_FREE_MODEL],(Decimal('0'),Decimal('0')))
+ def test_free_only_fails_closed_before_network(self):
+  config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1'})
+  c=ModelClient(config,opener=lambda *a,**k:self.fail('unconfirmed free tier must not call network'))
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'Free tier'):
+    c.complete([])
+  confirmed_no_rate=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true'})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'positive request rate'):
+    ModelClient(confirmed_no_rate,opener=lambda *a,**k:self.fail('unbounded rate must not call network')).complete([])
+  confirmed=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_FALLBACK_MODEL':'paid-model'})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'fallback'):
+    ModelClient(confirmed,opener=lambda *a,**k:self.fail('fallback config must not call network')).complete([])
+  nonzero=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MODEL_PRICES':json.dumps({GEMINI_FREE_MODEL:[1,2]})})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'zero-price'):
+    ModelClient(nonzero,opener=lambda *a,**k:self.fail('nonzero price must not call network')).complete([])
+ def test_free_only_runtime_preflight_requires_confirmed_project_and_rate(self):
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_COST_USD':'0.01','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13'}
+  checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
+  self.assertTrue(checked['valid'],checked['errors']); self.assertEqual(checked['network_calls_made'],0)
+  self.assertNotIn('private-test-placeholder',json.dumps(checked))
+  env.pop('MARKETING_AGENT_FREE_TIER_CONFIRMED')
+  checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
+  self.assertFalse(checked['valid']); self.assertTrue(any('Free tier' in error for error in checked['errors']))
+ def test_gemini_endpoint_auth_and_structured_response(self):
+  seen={}
+  def opener(req,timeout):
+   seen['url']=req.full_url; seen['auth']=req.get_header('Authorization'); seen['body']=json.loads(req.data); seen['timeout']=timeout
+   return Response(provider_payload('{"ok":true}'))
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1'}
+  config=ModelConfig.from_env(env); c=ModelClient(config,opener=opener)
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}): result=c.complete_json([{'role':'user','content':'Return JSON with ok true'}])
+  obj,response=result
+  self.assertEqual(obj,{'ok':True}); self.assertEqual(seen['url'],GEMINI_OPENAI_BASE_URL+'/chat/completions')
+  self.assertEqual(seen['auth'],'Bearer private-test-placeholder'); self.assertEqual(seen['body']['model'],GEMINI_FREE_MODEL)
+  self.assertNotIn('private-test-placeholder',json.dumps(c.usage_report()))
+  self.assertEqual(response.estimated_cost_usd,'0')
+ def test_gemini_unauthorized_error_is_sanitized_and_counted(self):
+  key='private-test-placeholder'
+  error=urllib.error.HTTPError('https://provider',401,'unauthorized',{},io.BytesIO(json.dumps({'error':{'message':'invalid '+key}}).encode()))
+  config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_RETRY_LIMIT':'0'})
+  client=ModelClient(config,opener=lambda *a,**k:(_ for _ in ()).throw(error))
+  with patch.dict(os.environ,{'GEMINI_API_KEY':key}):
+   with self.assertRaises(ModelAPIError) as caught: client.complete([])
+  self.assertEqual(caught.exception.status,401); self.assertNotIn(key,str(caught.exception))
+  self.assertTrue(client.usage_report()['records'][0]['failed'])
+ def test_reported_total_discrepancy_is_preserved_and_cost_unknown(self):
+  payload=json.loads(provider_payload(usage={'prompt_tokens':12,'completion_tokens':7,'total_tokens':93}).decode())
+  c=ModelClient(ModelConfig(api_key_env='TEST_USAGE_KEY',text_model='mock-text',prices_per_million={'mock-text':(Decimal('1'),Decimal('2'))}),opener=lambda *a,**k:Response(json.dumps(payload).encode()))
+  with patch.dict(os.environ,{'TEST_USAGE_KEY':'test-placeholder'}): r=c.complete([])
+  report=c.usage_report()
+  self.assertEqual((r.input_tokens,r.output_tokens,r.total_tokens,r.unaccounted_tokens),(12,7,93,74))
+  self.assertIsNone(r.estimated_cost_usd); self.assertEqual(report['total_tokens'],93)
+  self.assertEqual(report['unaccounted_tokens'],74); self.assertIsNone(report['estimated_cost_usd'])
+ def test_reasoning_tokens_explain_total_and_are_included_in_cost(self):
+  payload=json.loads(provider_payload(usage={'prompt_tokens':12,'completion_tokens':7,'total_tokens':93,'completion_tokens_details':{'reasoning_tokens':74}}).decode())
+  c=ModelClient(ModelConfig(api_key_env='TEST_USAGE_KEY',text_model='mock-text',prices_per_million={'mock-text':(Decimal('1'),Decimal('2'))}),opener=lambda *a,**k:Response(json.dumps(payload).encode()))
+  with patch.dict(os.environ,{'TEST_USAGE_KEY':'test-placeholder'}): r=c.complete([])
+  self.assertEqual(r.reasoning_tokens,74); self.assertEqual(r.reported_token_delta,74); self.assertEqual(r.unaccounted_tokens,0)
+  self.assertEqual(r.estimated_cost_usd,'0.000174')
 
 class AgentAndEvaluationTests(unittest.TestCase):
  def setUp(self): self.tmp=tempfile.TemporaryDirectory(); self.env=patch.dict(os.environ,{'MARKETING_AGENT_TRACE_DIR':self.tmp.name,'MARKETING_AGENT_CACHE_DIR':self.tmp.name+'\\cache'}); self.env.start()
