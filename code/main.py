@@ -18,8 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from backend.repository import DatasetError, build_case_bundle
+from backend.runtime import GuardedModelClient
+from agent.model_client import ModelClient, ModelConfig, MockModelClient
 from contracts.output import OUTPUT_COLUMNS
 from evaluation.numerical import validate_plan
+from evaluation.pipeline import run_agent_case
+from evaluation.batch import run_agent_batch, execution_fingerprint
+from evaluation.reporting import write_development_reports
 from optimization.optimizer import plan_budget
 
 
@@ -143,21 +148,88 @@ def _dataset_path(raw: str, repo_root: Path) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the numerical development baseline (not the complete AI agent).")
+    parser = argparse.ArgumentParser(description="Run the campaign agent or its explicitly labelled numerical development baseline.")
     parser.add_argument("--dataset-dir", default="dataset", help="Kickoff dataset directory (default: dataset).")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--case-id", help="Run one scored case and print its plan as JSON.")
     mode.add_argument("--samples", action="store_true", help="Run the 37 worked sample requests.")
     mode.add_argument("--all", action="store_true", help="Run all scored requests; requires --write-baseline and --output.")
     mode.add_argument("--check-all", action="store_true", help="Build, plan, and validate all scored requests without writing a CSV.")
+    mode.add_argument("--agent-case-id", help="Run one case through the configured AI agent and both evaluators.")
+    mode.add_argument("--mock-agent-case-id", help="Run one case through a mock AI client for offline integration checks.")
+    mode.add_argument("--agent-cases", help="Run a comma-separated selection through the configured agent; needs --output.")
+    mode.add_argument("--agent-all", action="store_true", help="Run all scored cases through the configured agent; needs --output and runtime credentials.")
+    mode.add_argument("--mock-agent-cases", help="Run selected comma-separated cases with mock responses for offline integration checks.")
     parser.add_argument("--output", help="Output path for baseline CSV; never point at dataset/output.csv.")
     parser.add_argument("--write-baseline", action="store_true", help="Explicitly permit writing the numerical-only baseline CSV.")
     parser.add_argument("--checkpoint", help="Optional JSONL checkpoint path for resumable batch runs.")
+    parser.add_argument("--workers", type=int, default=1, help="Maximum concurrent case workers for AI batches (default: 1).")
+    parser.add_argument("--case-timeout", type=float, default=180.0, help="Per-case timeout in seconds for AI batches.")
+    parser.add_argument("--max-run-cost-usd", help="Optional estimated USD spend cap; requires explicit model price configuration.")
+    parser.add_argument("--rate-limit-rps", type=float, help="Optional maximum model requests per second.")
+    parser.add_argument("--report-dir", help="Optional development evaluation/usage report directory; never a submission report path by default.")
     args = parser.parse_args(argv)
     repo_root = Path(__file__).resolve().parent.parent
     dataset_dir = _dataset_path(args.dataset_dir, repo_root)
 
     try:
+        if args.agent_cases or args.agent_all or args.mock_agent_cases:
+            if not args.output:
+                parser.error("AI batch execution requires --output with a development output path.")
+            output_path = Path(args.output).resolve()
+            if output_path.name.casefold() == "output.csv" or output_path == (dataset_dir / "output.csv").resolve():
+                parser.error("This round must use a development output path and must not write output.csv.")
+            if args.agent_all:
+                case_ids = _read_cases(dataset_dir, samples=False)
+            else:
+                case_ids = [x.strip() for x in (args.agent_cases or args.mock_agent_cases).split(",") if x.strip()]
+            if not case_ids or len(case_ids) != len(set(case_ids)):
+                parser.error("AI batch case IDs must be nonempty and unique.")
+            if args.mock_agent_cases:
+                client = MockModelClient([response for _ in case_ids for response in (
+                    {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock-only development response."},
+                    {"checks": []},
+                )])
+                config = None
+            else:
+                config = ModelConfig.from_env()
+                if not config.model_for("reasoning"):
+                    raise ValueError("AI batch unavailable: no text/reasoning model is configured in the environment.")
+                if not os.environ.get(config.api_key_env):
+                    raise ValueError("AI batch unavailable: configured API key environment variable is absent; no key value was read or printed.")
+                client = GuardedModelClient(ModelClient(config), max_run_cost_usd=args.max_run_cost_usd, requests_per_second=args.rate_limit_rps)
+            result = run_agent_batch(case_ids, dataset_dir, client, workers=args.workers, case_timeout_seconds=args.case_timeout, checkpoint_path=args.checkpoint, fingerprint=execution_fingerprint(dataset_dir, client))
+            if args.report_dir:
+                ordered_results = [result["results"].get(case_id, {"case_id": case_id, "status": "not_run"}) for case_id in case_ids]
+                usage = client.usage_report() if hasattr(client, "usage_report") else None
+                write_development_reports(args.report_dir, ordered_results, usage=usage, run_kind="mock-batch" if args.mock_agent_cases else "live-development-batch")
+            if not result["complete"]:
+                print(json.dumps({"run_type": "ai_batch", "complete": False, "completed": result["completed_count"], "requested": len(case_ids), "results": result["results"]}, ensure_ascii=False, indent=2, allow_nan=False))
+                return 2
+            _write_csv(result["plans_in_order"], output_path)
+            print(json.dumps({"run_type": "mock_ai_development_batch" if args.mock_agent_cases else "ai_batch", "complete": True, "cases": len(case_ids), "output": str(output_path), "fingerprint": result["fingerprint"], "usage": client.usage_report() if hasattr(client, "usage_report") else {"actual_usage": "mock calls; token counts unavailable"}}, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0
+
+        if args.agent_case_id or args.mock_agent_case_id:
+            case_id = args.agent_case_id or args.mock_agent_case_id
+            bundle = build_case_bundle(case_id, dataset_dir)
+            if args.mock_agent_case_id:
+                client = MockModelClient([
+                    {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock-only integration response; no live creative or campaign reasoning was performed."},
+                    {"checks": []},
+                ])
+            else:
+                client = GuardedModelClient(ModelClient(ModelConfig.from_env()), max_run_cost_usd=args.max_run_cost_usd, requests_per_second=args.rate_limit_rps)
+            result = run_agent_case(bundle, client)
+            if args.report_dir:
+                write_development_reports(args.report_dir, [result], usage=result.get("usage"), run_kind="mock-agent-case" if args.mock_agent_case_id else "live-agent-case")
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            if args.mock_agent_case_id:
+                print("MOCK AGENT RUN: does not represent a real model analysis.", file=sys.stderr)
+            else:
+                print("AI agent run; check status and both evaluator verdicts before using the plan.", file=sys.stderr)
+            return 0 if result.get("status") == "complete" else 2
+
         if args.case_id:
             bundle = build_case_bundle(args.case_id, dataset_dir)
             plan = plan_budget(bundle)

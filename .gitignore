@@ -30,3 +30,4 @@ api_keys.*
 /code.zip
 /chat_transcript.zip
 /submission-stage/
+/.local/

@@ -307,7 +307,7 @@ def build_case_bundle(case_id: str, dataset_dir: str | Path = "dataset") -> dict
         "excluded_future_delivery_count": len(future_deliveries),
         "comparison_arm_delivery_ids": sorted(companion_ids),
     }
-    return {
+    bundle = {
         "case_id": str(case_id),
         "request": dict(request),
         "brief": brief,
@@ -323,6 +323,17 @@ def build_case_bundle(case_id: str, dataset_dir: str | Path = "dataset") -> dict
         "evidence_refs": evidence_refs,
         "data_quality": data_quality,
     }
+    # Keep assignment/audit rows intact and add deterministic arm summaries.
+    # Optional delivered windows are only forwarded when supplied explicitly by
+    # a delivery record; segment bounds are not misrepresented as delivery bounds.
+    from backend.analysis import calculate_all_comparison_metrics
+    bundle["comparison_results"] = calculate_all_comparison_metrics(bundle)
+    bundle["video_windows"] = [
+        {"delivery_id": row.get("delivery_id"), "window_start_seconds": row.get("window_start_seconds"), "window_end_seconds": row.get("window_end_seconds"), "window_start_ms": row.get("window_start_ms"), "window_end_ms": row.get("window_end_ms")}
+        for row in deliveries
+        if any(row.get(key) is not None for key in ("window_start_seconds", "window_end_seconds", "window_start_ms", "window_end_ms"))
+    ]
+    return bundle
 
 
 def clear_repository_cache() -> None:

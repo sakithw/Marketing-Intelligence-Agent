@@ -5,6 +5,31 @@ requirements in `AGENTS.md`, `problem_statement.md`, and `SUBMISSION.md` take
 priority over implementation preferences. Participant-facing files under
 `dataset/` are inputs and must remain unchanged.
 
+## Round 03 integration status (2026-12-12)
+
+- Phases 01-04 have verified implementation. Phase 05 has a deterministic
+  greedy baseline, supported constraints and sample regression, but not a
+  general mixed-integer/global optimizer. Phase 06 has the provider adapter,
+  bounded agent and mock-verified orchestration; live provider benchmarking is
+  blocked until an authorized provider/model configuration is supplied.
+- Phases 07-09 have local media helpers, comparison arm metrics, creative
+  eligibility review, an experiment feasibility service, and combined
+  mechanical/semantic evaluation. Missing language labels, absent media tools,
+  and incomplete explicit test costs/timing remain review states.
+- Phase 10 remains green at 37/37 reference allocations and 270/270 comparable
+  metric rows. The numerical smoke baseline remains 500/500.
+- Phase 11 has resumable, fingerprinted development batch support, but no final
+  500-case AI run, `output.csv`, submission reports, or upload was performed.
+- Phase 12 remains open. A live Orchestrate MCP contract currently reports
+  different JSON-column names than this checkout's official starter contract;
+  resolve that before final CSV generation. Environment-specific model pricing,
+  optional media binaries, and final Codex trace export also remain open.
+
+Reproduce combined offline checks with `python -B code\tests\run_all.py`,
+`python -B code\main.py --samples`, and `python -B code\main.py --check-all`.
+Use `--mock-agent-case-id <case>` only to verify integration wiring. It is not a
+live model result. See `docs/BACKEND_HANDOFF.md` for limits and API contracts.
+
 ## 01. Project initialization
 
 - **Objectives:** Establish the repository baseline, understand the official

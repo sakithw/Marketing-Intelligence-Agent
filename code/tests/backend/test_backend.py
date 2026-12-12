@@ -13,6 +13,7 @@ from contracts.output import OUTPUT_COLUMNS
 from evaluation.numerical import validate_plan
 from optimization.optimizer import plan_budget
 from tests.backend.fixtures import make_bundle
+from creative.media import encode_image
 
 
 class NumericalBackendTests(unittest.TestCase):
@@ -144,6 +145,42 @@ class NumericalBackendTests(unittest.TestCase):
         self.assertTrue(all(row.get("delivery_date", "") <= bundle["as_of"] for row in bundle["deliveries"] if row.get("evidence_role") == "case_scope"))
         self.assertEqual(validate_plan(bundle, plan_budget(bundle))["case_id"], "case_36")
 
+    def test_greedy_linear_allocation_matches_adversarial_optimum(self):
+        bundle = make_bundle(objective="max_confirmed_outcomes")
+        bundle["request"]["budget_usd"] = "40"
+        bundle["scopes"][0]["max_spend_usd"] = "30"
+        bundle["scopes"].append({"scope_id": "scope_2", "eligible": 1, "max_spend_usd": "10", "evidence_role": "case_scope"})
+        delivery = deepcopy(bundle["deliveries"][0])
+        delivery.update(delivery_id="delivery_2", scope_id="scope_2", spend_usd="20")
+        bundle["deliveries"].append(delivery)
+        for table, updates in (("outcomes", {"report_id": "outcome_report_2", "count": 2}), ("secondary_metrics", {"report_id": "secondary_report_2", "numerator": 1})):
+            row = deepcopy(bundle[table][0])
+            row.update(delivery_id="delivery_2", **updates)
+            bundle[table].append(row)
+        limit = deepcopy(bundle["ad_limits"][0])
+        limit.update(limit_id="limit_2", scope_id="scope_2", max_spend_usd="10")
+        bundle["ad_limits"].append(limit)
+        plan = plan_budget(bundle)
+        # Objective rates are linear in spend here; exact cent-grid enumeration
+        # confirms filling the higher-rate cap before the lower-rate cap.
+        self.assertEqual([(x["scope"]["scope_id"], x["allocation_usd"]) for x in plan["allocations_json"]], [("scope_1", 30), ("scope_2", 10)])
+
+    def test_optional_pillow_image_resizing(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is an optional media dependency")
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.png"
+            Image.new("RGB", (2400, 1200), color="blue").save(path)
+            result = encode_image(path, max_side=800)
+            import base64
+            import io
+            with Image.open(io.BytesIO(base64.b64decode(result["data_base64"]))) as resized:
+                self.assertLessEqual(max(resized.size), 800)
+                self.assertEqual(resized.size, (800, 400))
+            self.assertTrue(result["resized"])
 
 if __name__ == "__main__":
     unittest.main()

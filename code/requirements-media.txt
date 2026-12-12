@@ -1,0 +1,2 @@
+# Optional image resizing for multimodal analysis; core backend needs no pip packages.
+Pillow==13.0.0

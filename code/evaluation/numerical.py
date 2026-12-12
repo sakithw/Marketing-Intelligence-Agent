@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from copy import deepcopy
 from typing import Any
 
 from backend.metrics import CENT, ZERO, decimal_value, public_number, request_unit_values
@@ -112,7 +113,9 @@ def validate_plan(bundle: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any
     checks: list[dict[str, Any]] = []
     errors: list[str] = []
     warnings: list[str] = []
-    checks.append(_check("official_columns", isinstance(plan, dict) and tuple(plan.keys()) == OUTPUT_COLUMNS, "error", "Plan keys must match the official eight output columns in order."))
+    if not isinstance(plan, dict):
+        return {"case_id": str(bundle.get("case_id")), "verdict": "fail", "valid": False, "normalized_plan": None, "checks": [_check("official_columns", False, "error", "Plan must be an object matching the output contract.")], "errors": ["Plan is not an object."], "warnings": [], "recommended_corrections": ["Return a complete plan object."]}
+    checks.append(_check("official_columns", tuple(plan.keys()) == OUTPUT_COLUMNS, "error", "Plan keys must match the official eight output columns in order."))
     if tuple(plan.keys()) != OUTPUT_COLUMNS:
         errors.append("Plan does not match the official output columns.")
     case_id = str(bundle.get("case_id"))
@@ -125,9 +128,6 @@ def validate_plan(bundle: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any
         checks.append(_check(f"{key}_shape", valid, "error", f"{key} must be an array of objects."))
         if not valid:
             errors.append(f"{key} is not an array of objects.")
-    if not isinstance(plan, dict):
-        return {"case_id": case_id, "verdict": "fail", "checks": checks, "errors": errors, "warnings": warnings, "recommended_corrections": []}
-
     request = bundle["request"]
     budget = decimal_value(request.get("budget_usd")) or ZERO
     allocated = ZERO
@@ -292,8 +292,87 @@ def validate_plan(bundle: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any
     return {
         "case_id": case_id,
         "verdict": verdict,
+        "valid": verdict == "pass",
+        "normalized_plan": deepcopy(plan) if verdict == "pass" else None,
         "checks": checks,
         "errors": errors,
         "warnings": warnings,
         "recommended_corrections": sorted(set(errors)),
     }
+
+
+def normalize_plan(bundle: dict[str, Any], proposed_plan: dict[str, Any], baseline_plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Complete, cent-normalize, and independently validate a proposed plan.
+
+    Missing fields may be inherited from a trusted numerical baseline. The
+    proposal is accepted only when its allocations are backed by candidate
+    evidence and the strict numerical evaluator returns pass.
+    """
+    from backend.metrics import candidate_metrics
+
+    findings: list[dict[str, Any]] = []
+    if not isinstance(proposed_plan, dict):
+        return {"accepted": False, "valid": False, "normalized_plan": None, "findings": [{"severity": "error", "code": "plan_not_object"}], "validation": None}
+    base = deepcopy(baseline_plan) if isinstance(baseline_plan, dict) else {}
+    candidate = {key: deepcopy(proposed_plan.get(key, base.get(key))) for key in OUTPUT_COLUMNS}
+    if any(candidate.get(key) is None for key in OUTPUT_COLUMNS):
+        return {"accepted": False, "valid": False, "normalized_plan": None, "findings": [{"severity": "error", "code": "incomplete_plan", "detail": "Required contract field is absent and not available from the baseline."}], "validation": None}
+    if not isinstance(candidate.get("allocations_json"), list):
+        return {"accepted": False, "valid": False, "normalized_plan": None, "findings": [{"severity": "error", "code": "allocations_not_array"}], "validation": None}
+    allocations: list[dict[str, Any]] = []
+    total = ZERO
+    for index, item in enumerate(candidate["allocations_json"]):
+        if not isinstance(item, dict):
+            findings.append({"severity": "error", "code": "allocation_not_object", "index": index})
+            continue
+        amount = decimal_value(item.get("allocation_usd"))
+        if amount is None or amount < ZERO:
+            findings.append({"severity": "error", "code": "invalid_allocation_amount", "index": index})
+            continue
+        rounded = amount.quantize(CENT, rounding=ROUND_DOWN)
+        if rounded == ZERO:
+            findings.append({"severity": "warning", "code": "zero_allocation_removed", "index": index})
+            continue
+        row = deepcopy(item)
+        row["allocation_usd"] = public_number(rounded)
+        allocations.append(row)
+        total += rounded
+    candidate["allocations_json"] = allocations
+    budget = decimal_value(bundle.get("request", {}).get("budget_usd")) or ZERO
+    if total > budget:
+        findings.append({"severity": "error", "code": "proposal_over_budget", "allocated_usd": public_number(total), "budget_usd": public_number(budget)})
+    else:
+        candidate["unallocated_budget_usd"] = public_number(budget - total)
+
+    metric_index = {
+        (str(row.get("ad_variant_id")), str(row.get("scope", {}).get("scope_id"))): row
+        for row in candidate.get("decision_metrics_json", [])
+        if isinstance(row, dict) and isinstance(row.get("scope"), dict)
+    }
+    bundle_metrics = {
+        (str(row.get("ad_variant_id")), str(row.get("scope", {}).get("scope_id"))): row
+        for row in candidate_metrics(bundle)
+    }
+    refs = {str(x.get("source_id")): x for x in bundle.get("evidence_refs", []) if isinstance(x, dict) and x.get("source_id")}
+    cited = {str(x.get("source_id")) for x in candidate.get("evidence_refs_json", []) if isinstance(x, dict) and x.get("source_id")}
+    for index, allocation in enumerate(allocations):
+        scope = allocation.get("scope")
+        pair = (str(allocation.get("ad_variant_id")), str(scope.get("scope_id")) if isinstance(scope, dict) else "")
+        if pair not in metric_index or pair not in bundle_metrics:
+            findings.append({"severity": "error", "code": "unsupported_candidate", "index": index, "ad_variant_id": pair[0], "scope_id": pair[1]})
+            continue
+        support = bundle_metrics[pair]
+        if support["primary"].get("status") != "confirmed" or support["secondary"].get("status") != "confirmed" or support["secondary"].get("meets_limit") is not True:
+            findings.append({"severity": "error", "code": "candidate_evidence_not_feasible", "index": index, "ad_variant_id": pair[0], "scope_id": pair[1]})
+        for source_id in support.get("evidence_source_ids", []):
+            if source_id in refs and source_id not in cited:
+                candidate.setdefault("evidence_refs_json", []).append(deepcopy(refs[source_id]))
+                cited.add(source_id)
+    if any(x["severity"] == "error" for x in findings):
+        return {"accepted": False, "valid": False, "normalized_plan": None, "findings": findings, "validation": None}
+
+    result = validate_plan(bundle, candidate)
+    accepted = result.get("valid") is True
+    findings.extend({"severity": "error", "code": "numeric_validation", "detail": error} for error in result.get("errors", []))
+    findings.extend({"severity": "warning", "code": "numeric_review", "detail": warning} for warning in result.get("warnings", []))
+    return {"accepted": accepted, "valid": accepted, "normalized_plan": result.get("normalized_plan") if accepted else None, "findings": findings, "validation": result}
