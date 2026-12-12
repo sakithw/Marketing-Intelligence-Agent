@@ -1,122 +1,308 @@
-"""OpenAI-compatible stdlib client with retries, JSON output, and token/cost tracking."""
+"""OpenAI-compatible stdlib client with bounded retries, budget guards and usage accounting."""
 from __future__ import annotations
-import json,os,random,re,threading,time,urllib.error,urllib.request
-from dataclasses import dataclass,field
-from decimal import Decimal
-from typing import Any,Mapping,Sequence
+
+import json
+import os
+import random
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Any, Mapping
+
+
 @dataclass(frozen=True)
 class ModelConfig:
- base_url:str="https://api.openai.com/v1"; api_key_env:str="MARKETING_AGENT_API_KEY"; text_model:str=""; vision_model:str=""; reasoning_model:str=""; timeout_seconds:float=45; max_concurrency:int=3; max_tokens:int=1800; retry_limit:int=2; retry_base_seconds:float=.5; prices_per_million:Mapping[str,tuple[Decimal,Decimal]]=field(default_factory=dict); capabilities:Mapping[str,Mapping[str,bool]]=field(default_factory=dict); fallback_model:str=""
- @classmethod
- def from_env(cls,env=None):
-  e=os.environ if env is None else env
-  try: prices={k:(Decimal(str(v[0])),Decimal(str(v[1]))) for k,v in json.loads(e.get("MARKETING_AGENT_MODEL_PRICES","{}")).items()}
-  except Exception: prices={}
-  try: caps=json.loads(e.get("MARKETING_AGENT_MODEL_CAPABILITIES","{}"))
-  except ValueError: caps={}
-  return cls(e.get("MARKETING_AGENT_API_BASE_URL",cls.base_url).rstrip("/"),e.get("MARKETING_AGENT_API_KEY_ENV",cls.api_key_env),e.get("MARKETING_AGENT_TEXT_MODEL",""),e.get("MARKETING_AGENT_VISION_MODEL",""),e.get("MARKETING_AGENT_REASONING_MODEL",""),_num(e.get("MARKETING_AGENT_TIMEOUT_SECONDS"),45.0),_int(e.get("MARKETING_AGENT_MAX_CONCURRENCY"),3),_int(e.get("MARKETING_AGENT_MAX_TOKENS"),1800),max(0,_int(e.get("MARKETING_AGENT_RETRY_LIMIT"),2)),_num(e.get("MARKETING_AGENT_RETRY_BASE_SECONDS"),.5),prices,caps if isinstance(caps,dict) else {},e.get("MARKETING_AGENT_FALLBACK_MODEL",""))
- def model_for(self,task): return self.vision_model if task in {"image","video"} and self.vision_model else self.reasoning_model if task in {"reasoning","evaluation"} and self.reasoning_model else self.text_model or self.fallback_model
- def supports(self,model,cap,default=True): return bool(self.capabilities.get(model,{}).get(cap,default))
+    base_url: str = "https://api.openai.com/v1"
+    api_key_env: str = "MARKETING_AGENT_API_KEY"
+    text_model: str = ""
+    vision_model: str = ""
+    reasoning_model: str = ""
+    timeout_seconds: float = 45
+    max_concurrency: int = 3
+    max_tokens: int = 1800
+    retry_limit: int = 2
+    retry_base_seconds: float = .5
+    prices_per_million: Mapping[str, tuple[Decimal, Decimal]] = field(default_factory=dict)
+    capabilities: Mapping[str, Mapping[str, bool]] = field(default_factory=dict)
+    fallback_model: str = ""
+    max_cost_usd: Decimal | None = None
+
+    @classmethod
+    def from_env(cls, env=None):
+        values = os.environ if env is None else env
+        try:
+            prices = {name: (Decimal(str(price[0])), Decimal(str(price[1])))
+                      for name, price in json.loads(values.get("MARKETING_AGENT_MODEL_PRICES", "{}")).items()}
+        except Exception:
+            prices = {}
+        try:
+            capabilities = json.loads(values.get("MARKETING_AGENT_MODEL_CAPABILITIES", "{}"))
+        except ValueError:
+            capabilities = {}
+        try:
+            cost_limit = Decimal(values["MARKETING_AGENT_MAX_COST_USD"]) if values.get("MARKETING_AGENT_MAX_COST_USD") else None
+            if cost_limit is not None and (not cost_limit.is_finite() or cost_limit < 0): cost_limit = None
+        except (InvalidOperation, ValueError, TypeError):
+            cost_limit = None
+        return cls(
+            base_url=values.get("MARKETING_AGENT_API_BASE_URL", cls.base_url).rstrip("/"),
+            api_key_env=values.get("MARKETING_AGENT_API_KEY_ENV", cls.api_key_env),
+            text_model=values.get("MARKETING_AGENT_TEXT_MODEL", ""),
+            vision_model=values.get("MARKETING_AGENT_VISION_MODEL", ""),
+            reasoning_model=values.get("MARKETING_AGENT_REASONING_MODEL", ""),
+            timeout_seconds=_num(values.get("MARKETING_AGENT_TIMEOUT_SECONDS"), 45.0),
+            max_concurrency=_int(values.get("MARKETING_AGENT_MAX_CONCURRENCY"), 3),
+            max_tokens=_int(values.get("MARKETING_AGENT_MAX_TOKENS"), 1800),
+            retry_limit=max(0, _int(values.get("MARKETING_AGENT_RETRY_LIMIT"), 2)),
+            retry_base_seconds=_num(values.get("MARKETING_AGENT_RETRY_BASE_SECONDS"), .5),
+            prices_per_million=prices,
+            capabilities=capabilities if isinstance(capabilities, dict) else {},
+            fallback_model=values.get("MARKETING_AGENT_FALLBACK_MODEL", ""),
+            max_cost_usd=cost_limit,
+        )
+
+    def model_for(self, task):
+        if task in {"image", "video"} and self.vision_model: return self.vision_model
+        if task in {"reasoning", "evaluation"} and self.reasoning_model: return self.reasoning_model
+        return self.text_model or self.fallback_model
+
+    def supports(self, model, capability, default=True):
+        return bool(self.capabilities.get(model, {}).get(capability, default))
+
+
 @dataclass
 class ModelResponse:
- content:str; tool_calls:list[dict[str,Any]]=field(default_factory=list); model:str=""; input_tokens:int|None=None; output_tokens:int|None=None; estimated_cost_usd:str|None=None; latency_ms:int=0; retry_count:int=0; raw_metadata:dict[str,Any]=field(default_factory=dict)
- def json_object(self):
-  t=self.content.strip(); fence=chr(96)*3
-  if t.startswith(fence):
-   lines=t.splitlines(); t="\n".join(lines[1:-1] if lines[-1].startswith(fence) else lines[1:])
-  x=json.loads(t)
-  if not isinstance(x,dict): raise ValueError("response must be object")
-  return x
+    content: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    model: str = ""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    estimated_cost_usd: str | None = None
+    latency_ms: int = 0
+    retry_count: int = 0
+    raw_metadata: dict[str, Any] = field(default_factory=dict)
+
+    def json_object(self):
+        text = self.content.strip(); fence = chr(96) * 3
+        if text.startswith(fence):
+            lines = text.splitlines()
+            text = "\n".join(lines[1:-1] if lines[-1].startswith(fence) else lines[1:])
+        value = json.loads(text)
+        if not isinstance(value, dict): raise ValueError("response must be object")
+        return value
+
+
 class ModelAPIError(RuntimeError):
- def __init__(self,message,status=None,retryable=False): super().__init__(message); self.status=status; self.retryable=retryable
+    def __init__(self, message, status=None, retryable=False):
+        super().__init__(message); self.status = status; self.retryable = retryable
+
+
 class ModelClient:
- def __init__(self,config=None,*,opener=None,sleeper=time.sleep,jitter=random.random):
-  self.config=config or ModelConfig.from_env(); self.opener=opener or urllib.request.urlopen; self.sleep=sleeper; self.jitter=jitter; self.sem=threading.BoundedSemaphore(max(1,self.config.max_concurrency)); self.lock=threading.Lock(); self.usage=[]; self.requests=set()
- def register_request(self,case_id):
-  if case_id is not None:
-   with self.lock: self.requests.add(str(case_id))
- def complete(self,messages,*,task="text",model=None,tools=None,response_format=None,max_tokens=None,case_id=None):
-  model=model or self.config.model_for(task)
-  if not model: raise ModelAPIError("No model configured")
-  key=os.environ.get(self.config.api_key_env,"")
-  if not key: raise ModelAPIError("Missing configured API key environment variable")
-  body={"model":model,"messages":list(messages),"max_tokens":max_tokens or self.config.max_tokens}
-  if response_format and self.config.supports(model,"json_mode"): body["response_format"]=dict(response_format)
-  if tools and self.config.supports(model,"tools"): body.update(tools=list(tools),tool_choice="auto")
-  req=urllib.request.Request(self._url(),data=json.dumps(body,ensure_ascii=False).encode(),method="POST",headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
-  start=time.monotonic(); retries=0
-  with self.sem:
-   while True:
-    try:
-     with self.opener(req,timeout=self.config.timeout_seconds) as r: payload=json.loads(r.read().decode("utf-8"))
-     result=self._parse(payload,model,retries,start)
-     with self.lock: self.usage.append({"case_id":case_id,"task":task,"model":result.model,"input_tokens":result.input_tokens,"output_tokens":result.output_tokens,"estimated_cost_usd":result.estimated_cost_usd,"latency_ms":result.latency_ms,"retry_count":retries})
-     return result
-    except urllib.error.HTTPError as e:
-     status=int(e.code); retryable=status==429 or status>=500
-     raw=e.read(); e.close(); msg=_provider_error(raw,key)
-     if not retryable or retries>=self.config.retry_limit: raise ModelAPIError(f"Provider HTTP {status}: {msg}",status,retryable) from None
-    except (urllib.error.URLError,TimeoutError,ConnectionError) as e:
-     if retries>=self.config.retry_limit: raise ModelAPIError(_redact(str(e),key),retryable=True) from None
-    except (json.JSONDecodeError,KeyError,IndexError,TypeError) as e: raise ModelAPIError("Invalid provider response: "+type(e).__name__) from None
-    self.sleep(self.config.retry_base_seconds*2**retries*(.75+.5*self.jitter())); retries+=1
- def complete_json(self,messages,**kw):
-  r=self.complete(messages,response_format={"type":"json_object"},**kw); return r.json_object(),r
- def usage_report(self):
-  with self.lock: rows=[dict(r) for r in self.usage]; request_count=len(self.requests)
-  costs=[r["estimated_cost_usd"] for r in rows]
-  cost=str(sum((Decimal(x) for x in costs),Decimal(0))) if costs and all(x is not None for x in costs) else "0" if not costs else None
-  by_model={}
-  for row in rows:
-   item=by_model.setdefault(row["model"],{"calls":0,"input_tokens":[],"output_tokens":[],"costs":[]}); item["calls"]+=1; item["input_tokens"].append(row["input_tokens"]); item["output_tokens"].append(row["output_tokens"]); item["costs"].append(row["estimated_cost_usd"])
-  for item in by_model.values():
-   item["input_tokens"]=_total(item.pop("input_tokens")); item["output_tokens"]=_total(item.pop("output_tokens")); values=item.pop("costs"); item["estimated_cost_usd"]=str(sum((Decimal(x) for x in values),Decimal(0))) if values and all(x is not None for x in values) else None
-  requests=request_count or len({r["case_id"] for r in rows if r.get("case_id") is not None})
-  it=_sum(rows,"input_tokens"); ot=_sum(rows,"output_tokens")
-  return {"calls":len(rows),"requests":requests,"records":rows,"by_model":by_model,"input_tokens":it,"output_tokens":ot,"total_tokens":it+ot if it is not None and ot is not None else None,"average_input_tokens_per_request":it/requests if it is not None and requests else None,"average_output_tokens_per_request":ot/requests if ot is not None and requests else None,"estimated_cost_usd":cost,"estimated_cost_per_request_usd":str(Decimal(cost)/requests) if cost is not None and requests else None}
- def _url(self):
-  b=self.config.base_url.rstrip("/"); return b if b.endswith("/chat/completions") else b+"/chat/completions"
- def _parse(self,p,model,retry,start):
-  c=p["choices"][0]; m=c.get("message",{}); content=m.get("content") or ""
-  if isinstance(content,list): content="".join(str(x.get("text","")) for x in content if isinstance(x,dict))
-  calls=[]
-  for x in m.get("tool_calls") or []:
-   f=x.get("function",{}); a=f.get("arguments","{}")
-   try: a=json.loads(a) if isinstance(a,str) else a
-   except ValueError: a={"_invalid_arguments":True}
-   calls.append({"id":str(x.get("id","")),"name":str(f.get("name","")),"arguments":a})
-  u=p.get("usage") or {}; it=_int_or_none(u.get("prompt_tokens",u.get("input_tokens"))); ot=_int_or_none(u.get("completion_tokens",u.get("output_tokens"))); actual=str(p.get("model",model)); prices=self.config.prices_per_million.get(actual)
-  cost=str((prices[0]*it+prices[1]*ot)/Decimal(1000000)) if prices and it is not None and ot is not None else None
-  return ModelResponse(str(content),calls,actual,it,ot,cost,round((time.monotonic()-start)*1000),retry,{"finish_reason":c.get("finish_reason"),"provider_id":p.get("id")})
+    def __init__(self, config=None, *, opener=None, sleeper=time.sleep, jitter=random.random):
+        self.config = config or ModelConfig.from_env()
+        self.opener = opener or urllib.request.urlopen
+        self.sleep = sleeper; self.jitter = jitter
+        self.sem = threading.BoundedSemaphore(max(1, self.config.max_concurrency))
+        self.lock = threading.Lock(); self.usage = []; self.requests = set()
+        self._reserved_cost = Decimal(0); self._budget_spend = Decimal(0)
+
+    def register_request(self, case_id):
+        if case_id is not None:
+            with self.lock: self.requests.add(str(case_id))
+
+    def complete(self, messages, *, task="text", model=None, tools=None, response_format=None, max_tokens=None, case_id=None):
+        selected_model = model or self.config.model_for(task)
+        if not selected_model: raise ModelAPIError("No model configured")
+        key = os.environ.get(self.config.api_key_env, "")
+        if not key: raise ModelAPIError("Missing configured API key environment variable")
+        output_limit = max_tokens or self.config.max_tokens
+        body = {"model": selected_model, "messages": list(messages), "max_tokens": output_limit}
+        if response_format and self.config.supports(selected_model, "json_mode"): body["response_format"] = dict(response_format)
+        if tools and self.config.supports(selected_model, "tools"): body.update(tools=list(tools), tool_choice="auto")
+        request = urllib.request.Request(self._url(), data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
+                                         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        start = time.monotonic(); retries = 0
+        with self.sem:
+            reservation = self._reserve_budget(selected_model, body, output_limit)
+            while True:
+                retry_after = None
+                try:
+                    with self.opener(request, timeout=self.config.timeout_seconds) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    result = self._parse(payload, selected_model, retries, start)
+                    self._finish_budget(reservation, result.estimated_cost_usd)
+                    self._record({"case_id": case_id, "task": task, "model": result.model,
+                                  "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                                  "estimated_cost_usd": result.estimated_cost_usd, "latency_ms": result.latency_ms,
+                                  "retry_count": retries, "attempts": retries + 1, "failed": False,
+                                  "budget_reserve_usd": str(reservation) if reservation is not None else None})
+                    return result
+                except urllib.error.HTTPError as error:
+                    status = int(error.code); retryable = status == 429 or status >= 500
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
+                    raw = error.read(); error.close(); message = _provider_error(raw, key)
+                    if not retryable or retries >= self.config.retry_limit:
+                        self._finish_budget(reservation, None)
+                        self._record_failure(case_id, task, selected_model, retries, start, status, "provider_http")
+                        raise ModelAPIError(f"Provider HTTP {status}: {message}", status, retryable) from None
+                except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+                    if retries >= self.config.retry_limit:
+                        self._finish_budget(reservation, None)
+                        self._record_failure(case_id, task, selected_model, retries, start, None, type(error).__name__)
+                        raise ModelAPIError(_redact(str(error), key), retryable=True) from None
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+                    self._finish_budget(reservation, None)
+                    self._record_failure(case_id, task, selected_model, retries, start, None, "invalid_response_" + type(error).__name__)
+                    raise ModelAPIError("Invalid provider response: " + type(error).__name__) from None
+                except Exception as error:
+                    self._finish_budget(reservation, None)
+                    self._record_failure(case_id, task, selected_model, retries, start, None, "provider_error_" + type(error).__name__)
+                    raise ModelAPIError("Provider request failed: " + type(error).__name__) from None
+                try: delay = min(60.0, max(0.0, float(retry_after))) if retry_after else None
+                except (ValueError, TypeError): delay = None
+                if delay is None: delay = self.config.retry_base_seconds * (2 ** retries) * (.75 + .5 * self.jitter())
+                self.sleep(min(60.0, delay)); retries += 1
+
+    def complete_json(self, messages, **kwargs):
+        result = self.complete(messages, response_format={"type": "json_object"}, **kwargs)
+        return result.json_object(), result
+
+    def usage_report(self):
+        with self.lock: rows = [dict(row) for row in self.usage]; request_count = len(self.requests); spend = self._budget_spend
+        successful = [row for row in rows if not row.get("failed")]
+        costs = [row["estimated_cost_usd"] for row in successful]
+        cost = str(sum((Decimal(value) for value in costs), Decimal(0))) if costs and all(value is not None for value in costs) else "0" if not costs else None
+        by_model = {}
+        for row in rows:
+            model = row["model"]
+            item = by_model.setdefault(model, {"calls": 0, "failed_calls": 0, "retry_attempts": 0, "input_tokens": [], "output_tokens": [], "costs": []})
+            item["calls"] += 1; item["failed_calls"] += int(bool(row.get("failed"))); item["retry_attempts"] += int(row.get("retry_count", 0))
+            item["input_tokens"].append(None if row.get("failed") else row["input_tokens"])
+            item["output_tokens"].append(None if row.get("failed") else row["output_tokens"])
+            item["costs"].append(None if row.get("failed") else row["estimated_cost_usd"])
+        for item in by_model.values():
+            item["input_tokens"] = _total(item.pop("input_tokens")); item["output_tokens"] = _total(item.pop("output_tokens"))
+            values = item.pop("costs")
+            item["estimated_cost_usd"] = str(sum((Decimal(value) for value in values), Decimal(0))) if values and all(value is not None for value in values) else None
+        requests = request_count or len({row["case_id"] for row in rows if row.get("case_id") is not None})
+        input_tokens = _sum(successful, "input_tokens"); output_tokens = _sum(successful, "output_tokens")
+        return {"calls": len(rows), "successful_calls": len(successful), "failed_calls": len(rows) - len(successful),
+                "retry_attempts": sum(int(row.get("retry_count", 0)) for row in rows), "attempts": sum(int(row.get("attempts", 1)) for row in rows),
+                "requests": requests, "records": rows, "by_model": by_model, "input_tokens": input_tokens,
+                "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens if input_tokens is not None and output_tokens is not None else None,
+                "average_input_tokens_per_request": input_tokens / requests if input_tokens is not None and requests else None,
+                "average_output_tokens_per_request": output_tokens / requests if output_tokens is not None and requests else None,
+                "estimated_cost_usd": cost, "estimated_cost_per_request_usd": str(Decimal(cost) / requests) if cost is not None and requests else None,
+                "budget_limit_usd": str(self.config.max_cost_usd) if self.config.max_cost_usd is not None else None,
+                "budget_spend_estimate_usd": str(spend)}
+
+    def _url(self):
+        base = self.config.base_url.rstrip("/")
+        return base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+    def _reserve_budget(self, model, body, max_tokens):
+        limit = self.config.max_cost_usd
+        if limit is None: return None
+        prices = self.config.prices_per_million.get(model)
+        if prices is None: raise ModelAPIError("Cost limit requires configured prices for the selected model")
+        serialized = len(json.dumps(body, ensure_ascii=False, default=str).encode("utf-8"))
+        input_tokens_upper_bound = serialized
+        reserve = (prices[0] * input_tokens_upper_bound + prices[1] * max_tokens) / Decimal(1_000_000)
+        with self.lock:
+            if self._budget_spend + self._reserved_cost + reserve > limit:
+                raise ModelAPIError("Configured model cost limit would be exceeded")
+            self._reserved_cost += reserve
+        return reserve
+
+    def _finish_budget(self, reservation, actual):
+        if reservation is None: return
+        with self.lock:
+            self._reserved_cost = max(Decimal(0), self._reserved_cost - reservation)
+            self._budget_spend += Decimal(actual) if actual is not None else reservation
+
+    def _record(self, row):
+        with self.lock: self.usage.append(row)
+
+    def _record_failure(self, case_id, task, model, retries, start, status, error):
+        self._record({"case_id": case_id, "task": task, "model": model, "input_tokens": None, "output_tokens": None,
+                      "estimated_cost_usd": None, "latency_ms": round((time.monotonic() - start) * 1000),
+                      "retry_count": retries, "attempts": retries + 1, "failed": True,
+                      "http_status": status, "error_type": error})
+
+    def _parse(self, payload, requested_model, retries, start):
+        choice = payload["choices"][0]; message = choice.get("message", {}); content = message.get("content") or ""
+        if isinstance(content, list): content = "".join(str(item.get("text", "")) for item in content if isinstance(item, dict))
+        calls = []
+        for item in message.get("tool_calls") or []:
+            function = item.get("function", {}); arguments = function.get("arguments", "{}")
+            try: arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+            except ValueError: arguments = {"_invalid_arguments": True}
+            calls.append({"id": str(item.get("id", "")), "name": str(function.get("name", "")), "arguments": arguments})
+        usage = payload.get("usage") or {}
+        input_tokens = _int_or_none(usage.get("prompt_tokens", usage.get("input_tokens")))
+        output_tokens = _int_or_none(usage.get("completion_tokens", usage.get("output_tokens")))
+        actual_model = str(payload.get("model", requested_model)); prices = self.config.prices_per_million.get(actual_model, self.config.prices_per_million.get(requested_model))
+        cost = str((prices[0] * input_tokens + prices[1] * output_tokens) / Decimal(1_000_000)) if prices and input_tokens is not None and output_tokens is not None else None
+        return ModelResponse(str(content), calls, actual_model, input_tokens, output_tokens, cost,
+                             round((time.monotonic() - start) * 1000), retries,
+                             {"finish_reason": choice.get("finish_reason"), "provider_id": payload.get("id")})
+
+
 class MockModelClient:
- def __init__(self,responses=()): self.responses=list(responses); self.calls=[]; self.requests=set()
- def register_request(self,case_id):
-  if case_id is not None: self.requests.add(str(case_id))
- def complete(self,messages,**kw):
-  self.calls.append({"messages":list(messages),**kw})
-  if not self.responses: raise ModelAPIError("Mock response queue empty")
-  x=self.responses.pop(0)
-  if isinstance(x,Exception): raise x
-  if isinstance(x,ModelResponse): return x
-  if isinstance(x,Mapping) and "content" in x: return ModelResponse(str(x.get("content","")),list(x.get("tool_calls",[])),str(x.get("model","mock")),x.get("input_tokens"),x.get("output_tokens"),x.get("estimated_cost_usd"),int(x.get("latency_ms",0)),int(x.get("retry_count",0)))
-  return ModelResponse(json.dumps(x,ensure_ascii=False) if isinstance(x,Mapping) else str(x),model="mock")
- def complete_json(self,messages,**kw): r=self.complete(messages,**kw); return r.json_object(),r
-def _int(x,d):
- try: n=int(x); return n if n>0 else d
- except (ValueError,TypeError): return d
-def _num(x,d):
- try: n=float(x); return n if n>0 else d
- except (ValueError,TypeError): return d
-def _int_or_none(x):
- try: return int(x) if x is not None else None
- except (ValueError,TypeError): return None
-def _sum(rows,key):
- v=[r[key] for r in rows]; return sum(v) if v and all(x is not None for x in v) else 0 if not v else None
-def _total(values): return sum(values) if values and all(x is not None for x in values) else None
-def _redact(text,key):
- if key: text=text.replace(key,"[REDACTED]")
- return re.sub(r"(?i)bearer\s+[^\s,;]+|\bsk-[A-Za-z0-9_-]{12,}\b","[REDACTED]",text)[:300]
-def _provider_error(raw,key):
- try: msg=json.loads(raw.decode("utf-8",errors="replace")).get("error",{}).get("message","provider error")
- except Exception: msg="provider error"
- return _redact(str(msg),key)
+    def __init__(self, responses=()): self.responses = list(responses); self.calls = []; self.requests = set()
+    def register_request(self, case_id):
+        if case_id is not None: self.requests.add(str(case_id))
+    def complete(self, messages, **kwargs):
+        self.calls.append({"messages": list(messages), **kwargs})
+        if not self.responses: raise ModelAPIError("Mock response queue empty")
+        value = self.responses.pop(0)
+        if isinstance(value, Exception): raise value
+        if isinstance(value, ModelResponse): return value
+        if isinstance(value, Mapping) and "content" in value:
+            return ModelResponse(str(value.get("content", "")), list(value.get("tool_calls", [])), str(value.get("model", "mock")),
+                                 value.get("input_tokens"), value.get("output_tokens"), value.get("estimated_cost_usd"),
+                                 int(value.get("latency_ms", 0)), int(value.get("retry_count", 0)))
+        return ModelResponse(json.dumps(value, ensure_ascii=False) if isinstance(value, Mapping) else str(value), model="mock")
+    def complete_json(self, messages, **kwargs):
+        result = self.complete(messages, **kwargs); return result.json_object(), result
+
+
+def _int(value, default):
+    try:
+        parsed = int(value); return parsed if parsed > 0 else default
+    except (ValueError, TypeError): return default
+
+
+def _num(value, default):
+    try:
+        parsed = float(value); return parsed if parsed > 0 else default
+    except (ValueError, TypeError): return default
+
+
+def _int_or_none(value):
+    try: return int(value) if value is not None else None
+    except (ValueError, TypeError): return None
+
+
+def _sum(rows, key):
+    values = [row.get(key) for row in rows]
+    return sum(values) if values and all(value is not None for value in values) else 0 if not values else None
+
+
+def _total(values):
+    return sum(values) if values and all(value is not None for value in values) else None
+
+
+def _redact(text, key):
+    if key: text = text.replace(key, "[REDACTED]")
+    return re.sub(r"(?i)bearer\s+[^\s,;]+|\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED]", text)[:300]
+
+
+def _provider_error(raw, key):
+    try: message = json.loads(raw.decode("utf-8", errors="replace")).get("error", {}).get("message", "provider error")
+    except Exception: message = "provider error"
+    return _redact(str(message), key)

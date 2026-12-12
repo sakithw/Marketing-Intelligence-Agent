@@ -2,12 +2,12 @@
 from __future__ import annotations
 import re
 from typing import Any,Mapping
-INVALID=(r"unlinked roster",r"unlinked .*replay",r"unlinked retry",r"retry.{0,60}unlinked",r"replay accounts",r"household overlap",r"repeat shoppers",r"audience expansion",r"general .* pool",r"cannot be joined back",r"outcome keys?.{0,50}differ",r"still open",r"publisher check.{0,40}open")
+INVALID=(r"unlinked roster",r"unlinked .*replay",r"unlinked retry",r"retry.{0,60}unlinked",r"replay accounts",r"household overlap",r"cross[- ]arm household",r"repeat shoppers?",r"audience expansion",r"general .* pool",r"cannot be joined back",r"outcome keys?.{0,50}(?:differ|mismatch)|outcome[- ]key mismatch",r"still open",r"publisher check.{0,40}open",r"verification (?:is )?(?:pending|unsettled|open)")
 CONFUSING=(r"cta difference",r"cta changed",r"different languages?",r"language from .{1,30} to ",r"different .*edition",r"different destination",r"attachment changed",r"media changed",r"offer changed")
 ISOLATED=(r"opening (?:line|scene|shot)",r"first sentence",r"wording of",r"single (?:image|frame|headline|cta)",r"one element")
 def classify_design(rows):
  texts=[" ".join(str(r.get(k,"")) for k in ("assignment_method","changed_element","held_fixed")) for r in rows]; blob=" ".join(texts).lower()
- flags=[p for p in INVALID if re.search(p,blob,re.I)]; conf=[p for p in CONFUSING if re.search(p,blob,re.I)]
+ flags=[p for p in INVALID if _affirmed_match(p,blob)]; conf=[p for p in CONFUSING if _affirmed_match(p,blob)]
  arm_deliveries={}
  for row in rows: arm_deliveries.setdefault(str(row.get("arm_id")),set()).add(str(row.get("delivery_id")))
  overlap=set()
@@ -30,6 +30,12 @@ def analyze_comparison(bundle:Mapping[str,Any],comparison_id:str):
  rows=[r for r in rows if not as_of or not r.get("reported_on") or str(r.get("reported_on"))<=as_of]
  if not rows: return {"comparison_id":comparison_id,"status":"unavailable","design_class":"unknown","arms":[]}
  design=classify_design(rows); creative=_creative_differences(bundle,rows)
+ facts=bundle.get("comparison_validity",{}).get(str(comparison_id),{}) if isinstance(bundle.get("comparison_validity",{}),Mapping) else {}
+ if isinstance(facts,Mapping):
+  fact_flags=facts.get("audit_flags",facts.get("invalid_reasons",[]))
+  if isinstance(fact_flags,(list,tuple)) and fact_flags:
+   design["audit_flags"].extend(str(x) for x in fact_flags)
+   design["design_class"]="invalid_comparison"
  if len(creative["different_fields"])>1:
   design["possible_confounders"].append("multiple_served_creative_fields_changed")
   if design["design_class"]!="invalid_comparison": design["design_class"]="whole_ad_comparison"
@@ -46,10 +52,17 @@ def analyze_comparison(bundle:Mapping[str,Any],comparison_id:str):
  for arm,records in groups.items():
   entry={"arm_id":arm,"delivery_ids":sorted({str(x.get("delivery_id")) for x in records}),"changed_element_notes":_unique(x.get("changed_element") for x in records),"held_fixed_notes":_unique(x.get("held_fixed") for x in records)}
   metrics=arm_results.get(arm) if isinstance(arm_results,Mapping) else None
+  if metrics is None and isinstance(arm_results,Mapping):
+   metrics=next((value for key,value in arm_results.items() if str(key).casefold()==str(arm).casefold()),None)
   if metrics is not None: entry["metrics"]=metrics
   arms.append(entry)
  settled=all(_metrics_settled(a.get("metrics")) for a in arms)
- status="analyzed" if design["design_class"] in {"isolated_creative_effect","whole_ad_comparison"} and settled else "inconclusive"
+ windows=_reporting_window_check(bundle,rows,arm_results)
+ if windows["status"]=="mismatch":
+  design["possible_confounders"].append("different_reporting_windows")
+ elif windows["status"]=="unavailable":
+  design["possible_confounders"].append("reporting_windows_unverified")
+ status="analyzed" if design["design_class"] in {"isolated_creative_effect","whole_ad_comparison"} and settled and windows["status"]=="consistent" else "inconclusive"
  scope_check=_scope_check(bundle,rows)
  if scope_check["status"]=="mismatch":
   design["possible_confounders"].append("audience_or_placement_mismatch")
@@ -60,11 +73,16 @@ def analyze_comparison(bundle:Mapping[str,Any],comparison_id:str):
   design["possible_confounders"].append("audience_language_mismatch")
   if design["design_class"]!="invalid_comparison": design["design_class"]="whole_ad_comparison"
   status="inconclusive"
- return {"comparison_id":str(comparison_id),"status":status,"as_of":as_of,"design":design,"creative_differences":creative,"scope_consistency":scope_check,"language_check":language,"arms":arms,"interpretation_limit":"Arm metric movement is available only when supplied by the deterministic numerical backend; do not infer causal lift from design notes alone."}
+ elif language.get("status")=="copy_language_unverified":
+  design["possible_confounders"].append("copy_language_not_verified_from_metadata")
+  status="inconclusive"
+ return {"comparison_id":str(comparison_id),"status":status,"as_of":as_of,"design":design,"creative_differences":creative,"scope_consistency":scope_check,"language_check":language,"reporting_window_check":windows,"arms":arms,"interpretation_limit":"Arm metric movement is available only when supplied by the deterministic numerical backend; do not infer causal lift from design notes alone."}
 def classify_test_feasibility(backend_result):
- """Expose backend feasibility without recomputing costs or deadlines."""
- if not isinstance(backend_result,Mapping): return {"status":"unavailable","fits_budget":None,"fits_deadline":None}
- return {"status":"evaluated","fits_budget":backend_result.get("fits_budget"),"fits_deadline":backend_result.get("fits_deadline"),"estimated_cost_usd":backend_result.get("estimated_cost_usd"),"available_for_test_usd":backend_result.get("available_for_test_usd"),"delivery_and_reporting_days":backend_result.get("delivery_and_reporting_days")}
+ """Expose both-arm feasibility fields verbatim; never estimate missing fields."""
+ required=("media_cost_per_arm_usd","one_time_fees_usd","rollout_residual_usd","available_for_test_usd","delivery_and_reporting_days","fits_budget","fits_deadline")
+ if not isinstance(backend_result,Mapping): return {"status":"unavailable","fits_budget":None,"fits_deadline":None,"missing_fields":list(required)}
+ missing=[key for key in required if key not in backend_result]
+ return {"status":"evaluated" if not missing else "incomplete","fits_budget":backend_result.get("fits_budget"),"fits_deadline":backend_result.get("fits_deadline"),"media_cost_per_arm_usd":backend_result.get("media_cost_per_arm_usd"),"one_time_fees_usd":backend_result.get("one_time_fees_usd"),"rollout_residual_usd":backend_result.get("rollout_residual_usd"),"available_for_test_usd":backend_result.get("available_for_test_usd"),"delivery_and_reporting_days":backend_result.get("delivery_and_reporting_days"),"missing_fields":missing,"backend_result":dict(backend_result)}
 def _metrics_settled(metrics):
  if not isinstance(metrics,Mapping): return False
  primary=metrics.get("primary",{}); secondary=metrics.get("secondary",{})
@@ -109,9 +127,50 @@ def _language_check(bundle,rows):
   d=delivery.get(str(row.get("delivery_id")),{}); scope=scopes.get(str(d.get("scope_id")),{}); ad=ads.get(str(d.get("ad_id")),{})
   lang=scope.get("language"); copy_lang=ad.get("language") or ad.get("copy_language")
   values.setdefault(str(row.get("arm_id")),[]).append({"audience_language":lang,"copy_language_label":copy_lang})
- audience={str(x.get("audience_language")) for vs in values.values() for x in vs if x.get("audience_language") not in (None,"")}
- status="mismatch" if len(audience)>1 else "consistent" if audience else "unavailable"
- return {"status":status,"by_arm":values,"note":"Ad-copy language must be checked from creative text; no language detector is assumed."}
+ audience={_language_primary(x.get("audience_language")) for vs in values.values() for x in vs if x.get("audience_language") not in (None,"")}
+ copy={_language_primary(x.get("copy_language_label")) for vs in values.values() for x in vs if x.get("copy_language_label") not in (None,"")}
+ status="mismatch" if len(audience)>1 or len(copy)>1 or bool(audience and copy and audience!=copy) else "copy_language_unverified" if audience and not copy else "consistent" if audience else "unavailable"
+ return {"status":status,"by_arm":values,"note":"Metadata can identify labeled language mismatches; inspect actual ad copy to confirm language when labels are absent."}
+
+def _language_primary(value):
+ return str(value).replace("_","-").split("-",1)[0].casefold() if value not in (None,"") else None
+
+def _affirmed_match(pattern,text):
+ for match in re.finditer(pattern,text,re.I):
+  prefix=text[max(0,match.start()-55):match.start()]
+  if not re.search(r"\b(?:no|not|without|never|zero|none|did not|does not)\b[^.;]{0,45}$",prefix,re.I): return True
+ return False
+
+def _reporting_window_check(bundle,rows,arm_results=None):
+ deliveries={str(x.get("delivery_id")):x for x in bundle.get("deliveries",[]) if isinstance(x,Mapping)}
+ outcome_windows={}; secondary_windows={}
+ objective=str((bundle.get("request") or {}).get("success_event","")); secondary=str((bundle.get("request") or {}).get("secondary_metric",""))
+ cutoff=str(bundle.get("as_of",""))
+ for row in bundle.get("outcomes",[]):
+  if not isinstance(row,Mapping) or (cutoff and str(row.get("reported_on",""))>cutoff) or row.get("event")!=objective or row.get("stage")!="outcome": continue
+  outcome_windows.setdefault(str(row.get("delivery_id")),set()).add(row.get("window_days",row.get("window_start",row.get("window_end"))))
+ for row in bundle.get("secondary_metrics",[]):
+  if not isinstance(row,Mapping) or (cutoff and str(row.get("reported_on",""))>cutoff) or row.get("metric")!=secondary: continue
+  secondary_windows.setdefault(str(row.get("delivery_id")),set()).add(row.get("window_days"))
+ by_arm={}
+ for row in rows:
+  did=str(row.get("delivery_id")); arm=str(row.get("arm_id"))
+  by_arm.setdefault(arm,{"outcome_windows":set(),"secondary_windows":set()})
+  by_arm[arm]["outcome_windows"].update(x for x in outcome_windows.get(did,set()) if x is not None)
+  by_arm[arm]["secondary_windows"].update(x for x in secondary_windows.get(did,set()) if x is not None)
+  metric=(arm_results or {}).get(arm,{}) if isinstance(arm_results,Mapping) else {}
+  if isinstance(metric,Mapping):
+   primary=metric.get("primary",{}); secondary_metric=metric.get("secondary",{})
+   if isinstance(primary,Mapping):
+    value=primary.get("window_days",primary.get("reporting_window_days"))
+    if value is not None: by_arm[arm]["outcome_windows"].add(value)
+   if isinstance(secondary_metric,Mapping):
+    value=secondary_metric.get("window_days",secondary_metric.get("reporting_window_days"))
+    if value is not None: by_arm[arm]["secondary_windows"].add(value)
+ profiles={arm:(tuple(sorted(map(str,value["outcome_windows"]))),tuple(sorted(map(str,value["secondary_windows"])))) for arm,value in by_arm.items()}
+ mismatch=len(set(profiles.values()))>1
+ complete=bool(profiles) and all(outcomes and secondary for outcomes,secondary in profiles.values())
+ return {"status":"mismatch" if mismatch else "consistent" if complete else "unavailable","by_arm":{arm:{"outcome_windows":list(value["outcome_windows"]),"secondary_windows":list(value["secondary_windows"])} for arm,value in by_arm.items()},"note":"A comparison is analyzed only when both arms' qualifying-outcome and guardrail reporting windows can be checked."}
 
 def _unique(xs):
  return list(dict.fromkeys(str(x) for x in xs if x not in (None,"")))

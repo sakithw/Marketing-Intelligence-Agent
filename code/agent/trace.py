@@ -14,3 +14,11 @@ class TraceRecorder:
  def record(self,event,**data):
   row={"timestamp":datetime.now(timezone.utc).isoformat(),"case_id":self.case_id,"event":event,**_safe(data)}; self.directory.mkdir(parents=True,exist_ok=True)
   with _LOCK,self.path.open("a",encoding="utf-8",newline="\n") as f: f.write(json.dumps(row,ensure_ascii=False,separators=(",",":"))+"\n")
+
+def record_numerical_validation(case_id,result,*,directory=None):
+ """Append CODEX A's independent numeric verdict/checks to the shared case trace."""
+ trace=TraceRecorder(case_id,directory)
+ if isinstance(result,dict):
+  trace.record("numerical_validation",verdict=result.get("verdict"),checks=result.get("checks",[]),errors=result.get("errors",[]),warnings=result.get("warnings",[]))
+ else:
+  trace.record("numerical_validation",verdict="unavailable",result_type=type(result).__name__)
