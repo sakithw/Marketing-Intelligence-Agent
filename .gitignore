@@ -1,0 +1,21 @@
+# Local development environment and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.env
+.env.*
+!.env.example
+
+# Challenge development transcript and trace exports
+/log.txt
+/agent-trace/
+/agent-trace.zip
+
+# Generated submission artifacts
+/output.csv
+/code.zip
+/chat_transcript.zip
+/submission-stage/
