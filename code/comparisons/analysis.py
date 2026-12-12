@@ -58,11 +58,12 @@ def analyze_comparison(bundle:Mapping[str,Any],comparison_id:str):
   arms.append(entry)
  settled=all(_metrics_settled(a.get("metrics")) for a in arms)
  windows=_reporting_window_check(bundle,rows,arm_results)
+ if len(groups)<2: design["possible_confounders"].append("comparison_requires_at_least_two_arms")
  if windows["status"]=="mismatch":
   design["possible_confounders"].append("different_reporting_windows")
  elif windows["status"]=="unavailable":
   design["possible_confounders"].append("reporting_windows_unverified")
- status="analyzed" if design["design_class"] in {"isolated_creative_effect","whole_ad_comparison"} and settled and windows["status"]=="consistent" else "inconclusive"
+ status="analyzed" if len(groups)>=2 and design["design_class"] in {"isolated_creative_effect","whole_ad_comparison"} and settled and windows["status"]=="consistent" else "inconclusive"
  scope_check=_scope_check(bundle,rows)
  if scope_check["status"]=="mismatch":
   design["possible_confounders"].append("audience_or_placement_mismatch")

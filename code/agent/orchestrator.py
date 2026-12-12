@@ -1,6 +1,6 @@
 """Bounded evidence-driven tool loop; numerical changes require backend validation."""
 from __future__ import annotations
-import copy,importlib,json,os
+import copy,importlib,json,os,re
 from pathlib import Path
 from typing import Any,Mapping
 from .schemas import validate_enrichment
@@ -48,6 +48,7 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
   try: result=r.json_object() if hasattr(r,"json_object") else json.loads(r.content); break
   except (ValueError,TypeError): messages.append({"role":"user","content":"Return one valid JSON object with the required fields; do not invent claims."})
  if not isinstance(result,dict): trace.record("fallback",reason="no valid final JSON"); return plan
+ _attach_experiment_details(result,bundle,plan,services)
  _attach_inspection_evidence(result,inspected_results)
  errors=validate_enrichment(result)+_grounding(bundle,result,inspected_ads)
  repair_limit=min(MAX_REPAIRS,max(0,int(getattr(getattr(model_client,"config",None),"repair_limit",MAX_REPAIRS))))
@@ -56,6 +57,7 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
   try:
    correction=_prompt("targeted_correction.md","Correct only the listed schema and evidence-ID failures. Return JSON only.")+"\n"+json.dumps(errors)
    repaired,rr=_call_json(model_client,messages+[{"role":"assistant","content":json.dumps(result,ensure_ascii=False)},{"role":"user","content":correction}],task="reasoning",case_id=cid,max_tokens=1800)
+   _attach_experiment_details(repaired,bundle,plan,services)
    _attach_inspection_evidence(repaired,inspected_results)
    new_errors=validate_enrichment(repaired)+_grounding(bundle,repaired,inspected_ads); trace.record("repair",model=getattr(rr,"model",None),input_tokens=getattr(rr,"input_tokens",None),output_tokens=getattr(rr,"output_tokens",None),errors=new_errors)
    if not new_errors: result=repaired; errors=[]
@@ -64,6 +66,7 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
  for k in ("creative_recommendations_json","comparisons_json","evidence_refs_json"):
   if k in result: plan[k]=_merge(plan.get(k,[]),result[k])
  if isinstance(result.get("rationale"),str): plan["rationale"]=result["rationale"]
+ _attach_experiment_details(plan,bundle,plan,services)
  proposal=result.get("allocation_proposal")
  if proposal is not None and proposal!=plan.get("allocations_json"):
   if not _proposal_supported(plan,proposal,bundle): trace.record("allocation_proposal_rejected",reason="candidate lacks backend decision metrics or source evidence")
@@ -94,11 +97,14 @@ def _tool(b,n,a,client=None,services=None):
   cid=str(a.get("comparison_id","")); return analyze_comparison(b,cid) if any(str(x.get("comparison_id"))==cid for x in b.get("ab_tests",[])) else {"error":"unknown comparison"}
  if n=="check_experiment_feasibility":
   service=getattr(services,"experiment_feasibility",None) if services is not None else None
-  if not callable(service): return {"status":"unavailable","fits_budget":None,"fits_deadline":None,"note":"No deterministic experiment-feasibility service is configured."}
   proposal=a.get("proposal")
   if not isinstance(proposal,Mapping): return {"error":"proposal must be an object"}
-  try: return {"status":"evaluated","backend_result":service(b,proposal)}
-  except Exception as exc: return {"status":"unavailable","error":type(exc).__name__}
+  if callable(service):
+   try: return {"status":"evaluated","source":"injected_backend_service","backend_result":service(b,proposal)}
+   except Exception as exc: return {"status":"unavailable","error":type(exc).__name__}
+  precomputed=b.get("experiment_feasibility")
+  if isinstance(precomputed,Mapping): return {"status":precomputed.get("status","backend_result_available"),"source":"precomputed_backend_bundle","backend_result":dict(precomputed),"note":"The deterministic backend computed feasibility for this case's current rollout baseline."}
+  return {"status":"unavailable","fits_budget":None,"fits_deadline":None,"note":"No deterministic experiment-feasibility service or precomputed backend result is available."}
  if n=="get_video_segments":
   did=str(a.get("delivery_id","")); valid={str(x.get("delivery_id")) for x in b.get("deliveries",[]) if isinstance(x,Mapping)}; return {"segments":[x for x in b.get("video_segments",[]) if str(x.get("delivery_id"))==did]} if did in valid else {"error":"delivery outside case"}
  if n=="get_evidence_records":
@@ -196,6 +202,44 @@ def _attach_inspection_evidence(result,inspected_results):
   if match:
    obs=match.get("observation",{})
    recommendation["inspection_evidence"]={"ad_id":match.get("ad_id"),"media_type":match.get("media_type"),"media_path":match.get("media_path"),"observation":obs,"inspected_timestamps_seconds":obs.get("inspected_timestamps_seconds",[]),"timestamp_evidence":obs.get("timestamp_evidence",[])}
+
+def _attach_experiment_details(result,bundle,rollout_plan,services=None):
+ """Copy feasibility fields from deterministic backend services into proposed tests."""
+ rows=result.get("comparisons_json",[]) if isinstance(result,Mapping) else []
+ if not isinstance(rows,list): return
+ request=bundle.get("request",{}) if isinstance(bundle.get("request"),Mapping) else {}
+ question=str(request.get("question", "")); deadline=bool(request.get("decision_deadline") or re.search(r"\bdeadline\b|\bby\s+20\d{2}-\d{2}-\d{2}",question,re.I))
+ for row in rows:
+  if not isinstance(row,dict) or row.get("status")!="proposed": continue
+  facts=None; source="unavailable"
+  service=getattr(services,"experiment_feasibility",None) if services is not None else None
+  if callable(service):
+   try: facts=service(bundle,row); source="injected_backend_service"
+   except Exception: facts=None
+  if not isinstance(facts,Mapping):
+   try:
+    estimator=getattr(importlib.import_module("backend.analysis"),"estimate_experiment_feasibility")
+    facts=estimator(bundle,rollout_plan); source="pinned_backend_service"
+   except (ImportError,AttributeError,TypeError,ValueError):
+    facts=bundle.get("experiment_feasibility")
+    source="precomputed_backend_bundle" if isinstance(facts,Mapping) else "unavailable"
+  if not isinstance(facts,Mapping): facts={}
+  field_map={"arm_costs_usd":"arm_costs_usd","estimated_cost_usd":"estimated_cost_usd","one_time_fee_usd":"one_time_fee_usd","rollout_residual_usd":"rollout_residual_usd","available_for_test_usd":"available_for_test_usd","budget_headroom_after_test_usd":"budget_headroom_after_test_usd","fits_budget":"fits_budget"}
+  has_pricing=any(facts.get(key) is not None for key in ("arm_costs_usd","estimated_cost_usd","one_time_fee_usd")) or bool(re.search(r"\$\s*\d",question))
+  if has_pricing:
+   for output_key,source_key in field_map.items(): row[output_key]=facts.get(source_key)
+  if deadline:
+   for output_key,source_key in (("delivery_and_reporting_days","delivery_and_reporting_days"),("final_evidence_date","final_evidence_date"),("decision_deadline","decision_deadline"),("fits_deadline","fits_deadline")):
+    row[output_key]=facts.get(source_key)
+  budget_fit=facts.get("fits_budget") if has_pricing else None
+  deadline_fit=facts.get("fits_deadline") if deadline else True
+  if not has_pricing and not deadline: row["feasibility"]="not_evaluated"
+  elif budget_fit is False or deadline_fit is False: row["feasibility"]="not_feasible"
+  elif budget_fit is True and deadline_fit is True: row["feasibility"]="available"
+  else: row["feasibility"]="incomplete"
+  row["feasibility_source"]=source
+  capabilities=bundle.get("backend_capabilities")
+  if isinstance(capabilities,dict): capabilities["experiment_feasibility"]=source
 def _proposal_supported(base,proposal,bundle=None):
  metrics=base.get("decision_metrics_json",[]); refs=base.get("evidence_refs_json",[])
  pairs={(str(m.get("ad_variant_id")),str((m.get("scope") or {}).get("scope_id"))) for m in metrics if isinstance(m,Mapping) and isinstance(m.get("scope"),Mapping)}

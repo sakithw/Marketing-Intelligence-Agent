@@ -97,6 +97,18 @@ def evaluate_reasoning(bundle: Mapping[str, Any], plan: Mapping[str, Any], model
                                or not isinstance(row["inspection_evidence"].get("observation"), Mapping))]
     add("creative_observation_has_inspection_record", not missing_inspection,
         "Visual observations require a matching media-inspection result from this run.")
+    observation_failures = _creative_observation_findings(creative)
+    add("creative_observation_matches_inspected_content", not observation_failures,
+        "A direct visual claim must be supported by the actual inspected observations, not only a valid media path.")
+    language_failures = _creative_language_findings(bundle, plan, creative, allocations)
+    add("creative_language_compatibility", not language_failures,
+        "Creative language claims and targeted copy language must agree with the audience language labels.")
+    timestamp_failures = _creative_timestamp_findings(creative)
+    add("creative_timestamps_grounded", not timestamp_failures,
+        "A cited creative timestamp must be present in inspected frames and remain within the delivered window.")
+    peer_failures = _peer_performance_findings(bundle, creative)
+    add("peer_performance_requires_comparable_evidence", not peer_failures,
+        "Peer ads can inspire creative ideas, but peer performance is not a client benchmark without comparable test evidence.")
 
     scope_rows = {str(s.get("scope_id")): s for s in bundle.get("scopes", []) if isinstance(s, Mapping)}
     invalid_scopes = [i for i, allocation in enumerate(allocations if isinstance(allocations, list) else [])
@@ -110,6 +122,12 @@ def evaluate_reasoning(bundle: Mapping[str, Any], plan: Mapping[str, Any], model
                         for a in allocations if isinstance(a, Mapping) and isinstance(a.get("scope"), Mapping)]
     add("rationale_allocation_metric_support", all(pair in metric_pairs for pair in allocation_pairs),
         "Each allocated ad/scope must have a corresponding deterministic decision-metric row.")
+    rationale_failures = _rationale_allocation_findings(plan, allocations)
+    add("rationale_matches_allocation", not rationale_failures,
+        "The rationale must not reject or contradict an ad that receives budget.")
+    uncertainty_failures = _allocation_uncertainty_findings(plan, allocations)
+    add("allocation_uncertainty_is_disclosed", not uncertainty_failures,
+        "When an allocated metric is pending, unavailable, or projected, explain that uncertainty in the rationale.")
     if objective == "net_value":
         by_pair = {(str(m.get("ad_variant_id")), str(m.get("scope", {}).get("scope_id"))): m
                    for m in metrics if isinstance(m, Mapping) and isinstance(m.get("scope"), Mapping)}
@@ -140,7 +158,14 @@ def evaluate_reasoning(bundle: Mapping[str, Any], plan: Mapping[str, Any], model
             comparison_failures.append(i)
             continue
         analysis = analyze_comparison(bundle, str(comparison_id))
-        if analysis.get("status") != "analyzed": comparison_failures.append(i)
+        expected_arms = {str(arm.get("arm_id")) for arm in analysis.get("arms", []) if isinstance(arm, Mapping)}
+        supplied_arms = {str(arm) for arm in comp.get("arms", [])} if isinstance(comp.get("arms"), list) else set()
+        if analysis.get("status") != "analyzed" or len(expected_arms) < 2 or not expected_arms.issubset(supplied_arms): comparison_failures.append(i)
+        finding = str(comp.get("finding", ""))
+        if analysis.get("status") == "analyzed" and not _comparison_metrics_reported(finding, analysis.get("arms", [])):
+            comparison_failures.append(i)
+        if comp.get("success_event") is not None and str(comp.get("success_event")) != str(request.get("success_event")):
+            comparison_failures.append(i)
         claim_text = " ".join(str(comp.get(key, "")) for key in ("finding", "conclusion", "interpretation", "rationale"))
         if _causal_language(claim_text) and analysis.get("design", {}).get("design_class") != "isolated_creative_effect":
             causal_failures.append(i)
@@ -158,10 +183,28 @@ def evaluate_reasoning(bundle: Mapping[str, Any], plan: Mapping[str, Any], model
         "Comparison findings must cite evidence IDs included in evidence_refs_json.")
 
     feasibility_errors = []
+    case_feasibility = bundle.get("experiment_feasibility")
+    if not isinstance(case_feasibility, Mapping):
+        quality = bundle.get("data_quality") if isinstance(bundle.get("data_quality"), Mapping) else {}
+        case_feasibility = quality.get("experiment_feasibility")
     for i, comp in enumerate(comparison_rows):
         if isinstance(comp, Mapping) and comp.get("status") == "proposed":
-            if comp.get("feasibility") in {"available", "feasible", "fits_budget", "fits_deadline"} and not bundle.get("backend_capabilities", {}).get("experiment_feasibility") == "injected":
+            claimed_feasible = comp.get("feasibility") in {"available", "feasible", "fits_budget", "fits_deadline"}
+            if claimed_feasible and bundle.get("backend_capabilities", {}).get("experiment_feasibility") not in {"injected", "injected_backend_service", "precomputed_backend_bundle", "pinned_backend_service"}:
                 feasibility_errors.append(i)
+            facts = comp.get("backend_feasibility") if isinstance(comp.get("backend_feasibility"), Mapping) else case_feasibility
+            if claimed_feasible and isinstance(facts, Mapping):
+                if facts.get("fits_budget") is not True or request.get("decision_deadline") and facts.get("fits_deadline") is not True:
+                    feasibility_errors.append(i)
+            prices_requested = bool(isinstance(facts, Mapping) and any(facts.get(k) is not None for k in ("arm_costs_usd", "estimated_cost_usd", "one_time_fee_usd")))
+            if prices_requested:
+                required_cost_fields = ("estimated_cost_usd", "available_for_test_usd", "fits_budget")
+                if any(key not in comp or comp.get(key) != facts.get(key) for key in required_cost_fields): feasibility_errors.append(i)
+                if facts.get("one_time_fee_usd") is not None and comp.get("one_time_fee_usd") != facts.get("one_time_fee_usd"): feasibility_errors.append(i)
+            if request.get("decision_deadline"):
+                for key in ("delivery_and_reporting_days", "final_evidence_date", "decision_deadline", "fits_deadline"):
+                    if key not in comp or (isinstance(facts, Mapping) and comp.get(key) != facts.get(key)):
+                        feasibility_errors.append(i)
     add("experiment_feasibility_not_invented", not feasibility_errors,
         "Do not claim experiment feasibility without a configured deterministic quote/timing service.")
 
@@ -230,6 +273,174 @@ def evaluate_with_repair(bundle, plan, model_client, repair_callback, *, max_att
     verdict["repair_attempts"] = attempts
     TraceRecorder(str(bundle.get("case_id", "unknown"))).record("bounded_reasoning_repair", attempts=attempts, verdict=verdict.get("verdict"))
     return current, verdict
+
+
+def _creative_language_findings(bundle, plan, creative, allocations):
+    failures = []
+    scopes = {str(row.get("scope_id")): row for row in bundle.get("scopes", []) if isinstance(row, Mapping)}
+    ads = {str(row.get("ad_id", row.get("ad_variant_id", ""))): row for row in bundle.get("ads", []) if isinstance(row, Mapping)}
+    pairs = {(str(row.get("ad_variant_id")), str((row.get("scope") or {}).get("scope_id"))) for row in allocations if isinstance(row, Mapping)}
+    for i, row in enumerate(creative):
+        if not isinstance(row, Mapping):
+            continue
+        language = row.get("language", row.get("copy_language", row.get("target_language")))
+        ad = ads.get(str(row.get("ad_variant_id", "")), {})
+        declared = language or ad.get("language") or ad.get("copy_language")
+        if not declared:
+            continue
+        for ad_id, scope_id in pairs:
+            if ad_id != str(row.get("ad_variant_id", "")):
+                continue
+            target = scopes.get(scope_id, {}).get("language")
+            if target and _language_code(str(declared)) and _language_code(str(target)) and _language_code(str(declared)) != _language_code(str(target)):
+                failures.append(i)
+    return failures
+
+
+def _creative_timestamp_findings(creative):
+    failures = []
+    pattern = re.compile(r"(?<!\d)(\d{1,2}:\d{2}(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:s|sec|seconds)?)", re.I)
+    for i, row in enumerate(creative):
+        if not isinstance(row, Mapping):
+            continue
+        inspection = row.get("inspection_evidence")
+        cited = row.get("timestamp_seconds", row.get("timestamps", []))
+        if isinstance(cited, (int, float)):
+            cited = [cited]
+        elif not isinstance(cited, list):
+            cited = []
+        text = " ".join(str(row.get(key, "")) for key in ("element", "proposed_change", "rationale"))
+        for token in pattern.findall(text):
+            try:
+                normalized = token.strip().lower().removesuffix("seconds").removesuffix("second").removesuffix("sec").removesuffix("s").strip()
+                if ":" in normalized:
+                    minute, second = normalized.split(":", 1)
+                    cited.append(float(minute) * 60 + float(second))
+                else:
+                    cited.append(float(normalized))
+            except ValueError:
+                continue
+        if not cited:
+            continue
+        if not isinstance(inspection, Mapping):
+            failures.append(i)
+            continue
+        allowed = []
+        for key in ("inspected_timestamps_seconds", "timestamp_evidence", "extracted_frames"):
+            values = inspection.get(key, [])
+            if isinstance(values, list):
+                for value in values:
+                    if isinstance(value, Mapping):
+                        allowed.extend(value.get(k) for k in ("timestamp_seconds", "requested_timestamp_seconds", "frame_pts_seconds") if value.get(k) is not None)
+                    elif isinstance(value, (int, float)):
+                        allowed.append(value)
+        window = inspection.get("delivered_window_seconds")
+        for timestamp in cited:
+            try:
+                value = float(timestamp)
+                in_frames = any(abs(value - float(point)) <= 0.25 for point in allowed)
+                in_window = not isinstance(window, (list, tuple)) or len(window) != 2 or float(window[0]) <= value <= float(window[1])
+                if not in_frames or not in_window:
+                    failures.append(i)
+                    break
+            except (TypeError, ValueError):
+                failures.append(i)
+                break
+    return failures
+
+
+def _peer_performance_findings(bundle, creative):
+    ads = {str(row.get("ad_id", row.get("ad_variant_id", ""))): row for row in bundle.get("ads", []) if isinstance(row, Mapping)}
+    validity = bundle.get("comparison_validity") if isinstance(bundle.get("comparison_validity"), Mapping) else {}
+    failures = []
+    for i, row in enumerate(creative):
+        if not isinstance(row, Mapping) or row.get("claim_type") not in {"performance_association", "causal_claim"}:
+            continue
+        ad = ads.get(str(row.get("ad_variant_id", "")), {})
+        source = str(ad.get("ad_source", ad.get("source_type", ""))).lower()
+        if source == "peer":
+            comparison_id = str(row.get("comparison_id", ""))
+            facts = validity.get(comparison_id)
+            if not isinstance(facts, Mapping) or facts.get("performance_comparable") is not True:
+                failures.append(i)
+    return failures
+
+
+def _rationale_allocation_findings(plan, allocations):
+    rationale = str(plan.get("rationale", ""))
+    failures = []
+    for row in allocations if isinstance(allocations, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        ad_id = str(row.get("ad_variant_id", ""))
+        scope = row.get("scope", {})
+        scope_id = str(scope.get("scope_id", "")) if isinstance(scope, Mapping) else ""
+        rejection = re.compile(r"(?:reject|rejected|avoid|do not recommend|not recommend|no budget to|should not fund|not fund)\W{0,35}" + re.escape(ad_id) + r"|" + re.escape(ad_id) + r"\W{0,35}(?:reject|avoid|do not recommend|not recommend|should not fund|not fund)", re.I)
+        if rejection.search(rationale):
+            failures.append((ad_id, scope_id))
+    return failures
+
+
+def _allocation_uncertainty_findings(plan, allocations):
+    by_pair = {(str(row.get("ad_variant_id")), str((row.get("scope") or {}).get("scope_id"))): row for row in plan.get("decision_metrics_json", []) if isinstance(row, Mapping)}
+    rationale = str(plan.get("rationale", "")).lower()
+    uncertainty_terms = ("pending", "unavailable", "partial", "projected", "not yet", "uncertain", "provisional", "incomplete")
+    failures = []
+    for allocation in allocations if isinstance(allocations, list) else []:
+        if not isinstance(allocation, Mapping):
+            continue
+        pair = (str(allocation.get("ad_variant_id")), str((allocation.get("scope") or {}).get("scope_id")))
+        metric = by_pair.get(pair, {})
+        states = [metric.get(name, {}).get("status") for name in ("primary", "secondary") if isinstance(metric.get(name), Mapping)]
+        if any(state in {"pending", "unavailable", "partial_window", "projected"} for state in states) and not any(term in rationale for term in uncertainty_terms):
+            failures.append(pair)
+    return failures
+
+
+def _creative_observation_findings(creative):
+    failures = []
+    stop = {"the", "and", "for", "with", "from", "this", "that", "use", "make", "show", "scene", "visual", "creative", "image", "video", "ad", "at", "on", "in", "to", "seconds", "second", "frame", "frames", "product"}
+    for i, row in enumerate(creative):
+        if not isinstance(row, Mapping) or row.get("claim_type") != "creative_observation":
+            continue
+        inspection = row.get("inspection_evidence")
+        if not isinstance(inspection, Mapping):
+            failures.append(i)
+            continue
+        observed_parts = []
+        def collect(value):
+            if isinstance(value, Mapping):
+                for child in value.values(): collect(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value: collect(child)
+            elif isinstance(value, str):
+                observed_parts.append(value.lower())
+        collect(inspection.get("observation", {}))
+        observed = " ".join(observed_parts)
+        claim = str(row.get("element", "")).lower()
+        tokens = {token for token in re.findall(r"[a-z]{3,}", claim) if token not in stop}
+        if not observed.strip() or tokens and not all(token in observed for token in tokens):
+            failures.append(i)
+    return failures
+
+
+def _comparison_metrics_reported(finding, arms):
+    text = str(finding).lower()
+    metric_names = set()
+    for arm in arms if isinstance(arms, list) else []:
+        if not isinstance(arm, Mapping):
+            continue
+        for key in ("primary", "secondary"):
+            metric = arm.get("metrics", {}).get(key, {}) if isinstance(arm.get("metrics"), Mapping) else {}
+            if isinstance(metric, Mapping) and metric.get("name"):
+                metric_names.add(str(metric["name"]).lower().replace("_", " "))
+    return bool(metric_names) and all(any(name in text or name.replace(" ", "_") in text for name in metric_names) for name in metric_names)
+
+
+def _language_code(value):
+    token = re.sub(r"[^a-z]", "", value.lower().split("-")[0].split("_")[0])
+    aliases = {"english": "en", "spanish": "es", "french": "fr", "german": "de", "arabic": "ar", "hindi": "hi", "tamil": "ta", "sinhala": "si", "portuguese": "pt", "italian": "it", "japanese": "ja", "korean": "ko", "chinese": "zh"}
+    return aliases.get(token, token if len(token) in {2, 3} else "")
 
 
 def _request(bundle):

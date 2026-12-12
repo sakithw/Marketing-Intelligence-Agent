@@ -102,13 +102,23 @@ def adapt_backend_bundle(bundle: Mapping[str, Any], services: BackendServices | 
             windows = []
             window_source = "service_error:" + type(exc).__name__
     result["video_windows"] = _normalize_video_windows(windows)
+    feasibility = result.get("experiment_feasibility")
+    if not isinstance(feasibility, Mapping):
+        quality = result.get("data_quality") if isinstance(result.get("data_quality"), Mapping) else {}
+        feasibility = quality.get("experiment_feasibility")
+    if isinstance(feasibility, Mapping):
+        result["experiment_feasibility"] = dict(feasibility)
+        feasibility_source = "precomputed_backend_bundle"
+    else:
+        result["experiment_feasibility"] = None
+        feasibility_source = "unavailable"
     result["backend_capabilities"] = {
         "candidate_metrics": candidate_source,
         "comparison_metrics": comparison_source,
         "comparison_validity_facts": validity_source,
         "video_windows": window_source,
         "creative_eligibility": "injected" if services.creative_eligibility else "unavailable",
-        "experiment_feasibility": "injected" if services.experiment_feasibility else "unavailable",
+        "experiment_feasibility": "injected" if services.experiment_feasibility else feasibility_source,
         "plan_validator": "injected" if services.plan_validator else _validator_availability(),
     }
     result["evidence_by_id"] = _evidence_index(result)

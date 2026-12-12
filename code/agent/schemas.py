@@ -14,6 +14,7 @@ def validate_enrichment(x):
    if y.get("comparison_id") is not None: e.append(f"proposed comparison {i} must use null comparison_id")
    required=("control","treatment","primary_metric","secondary_guardrail","minimum_criteria","switch_rule","feasibility")
    if any(not isinstance(y.get(k),str) or not y[k].strip() for k in required): e.append(f"proposed experiment {i} needs arms, metrics, decision criteria, switch rule, and feasibility status")
+   elif y.get("feasibility") not in {"available","unavailable","incomplete","not_evaluated","not_feasible"}: e.append(f"proposed experiment {i} has an unsupported feasibility status")
   elif y.get("evidence_refs") is not None and (not isinstance(y.get("evidence_refs"),list) or any(not isinstance(v,str) for v in y["evidence_refs"])): e.append(f"completed comparison {i} evidence_refs must be source IDs")
  for i,y in enumerate(x.get("evidence_refs_json",[])):
   if not isinstance(y,dict) or not isinstance(y.get("source_id"),str) or not isinstance(y.get("detail"),str): e.append(f"evidence reference {i} invalid")

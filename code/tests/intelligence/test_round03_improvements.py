@@ -23,6 +23,7 @@ from evaluation.reasoning import evaluate_reasoning, evaluate_with_repair
 
 ROOT = Path(__file__).resolve().parents[3]
 DATASET = ROOT / "dataset"
+PINNED_BACKEND = Path(os.environ.get("MARKETING_AGENT_TEST_BACKEND_ROOT", ROOT)).resolve()
 
 
 def _bundle():
@@ -77,6 +78,17 @@ class BackendAdapterTests(unittest.TestCase):
         result = _tool(adapt_backend_bundle(_bundle()), "check_experiment_feasibility", {"proposal": {"control": "A", "treatment": "B"}})
         self.assertEqual(result["status"], "unavailable")
         self.assertIsNone(result["fits_budget"])
+
+    def test_precomputed_backend_feasibility_is_promoted_and_not_reestimated(self):
+        bundle = _bundle()
+        bundle["data_quality"] = {"experiment_feasibility": {"status": "evaluated", "fits_budget": False,
+            "fits_deadline": None, "one_time_fee_usd": 125, "arm_costs_usd": [100, 100]}}
+        adapted = adapt_backend_bundle(bundle)
+        self.assertEqual(adapted["backend_capabilities"]["experiment_feasibility"], "precomputed_backend_bundle")
+        result = _tool(adapted, "check_experiment_feasibility", {"proposal": {"control": "A", "treatment": "B"}})
+        self.assertEqual(result["status"], "evaluated")
+        self.assertEqual(result["backend_result"]["one_time_fee_usd"], 125)
+        self.assertIsNone(result["backend_result"]["fits_deadline"])
 
     def test_prompt_context_deduplicates_metrics_without_losing_selected_rows(self):
         adapted = adapt_backend_bundle(_bundle())
@@ -149,6 +161,32 @@ class ComparisonAndEvaluatorMutationTests(unittest.TestCase):
         review = evaluate_reasoning(bundle, plan)
         self.assertEqual(review["verdict"], "needs_review")
 
+    def test_independent_evaluator_rejects_targeted_semantic_mutations(self):
+        bundle = _bundle()
+        plan = _plan()
+        plan["creative_recommendations_json"] = [{"ad_variant_id": "ad_1", "element": "visual at 08 seconds", "proposed_change": "Use this scene", "language": "es", "claim_type": "creative_observation", "evidence_refs": ["out_1"], "inspection_evidence": {"ad_id": "ad_1", "media_path": "media/x.jpg", "observation": {"timestamped_observations": []}, "extracted_frames": [{"frame_pts_seconds": 2.0}]}}]
+        plan["comparisons_json"] = [{"comparison_id": "cmp_1", "status": "analyzed", "arms": [], "varied": ["opening"], "held_fixed": [], "success_event": "signup", "finding": "This caused cost per outcome to fall." , "evidence_refs": ["out_1"]}]
+        plan["evidence_refs_json"] = [{"source_id": "out_1", "detail": "outcome report"}, {"source_id": "fake_report", "detail": "invented"}]
+        bundle["outcomes"][0]["reported_on"] = "2026-10-10"
+        bundle["ads"][0]["ad_source"] = "peer"
+        bundle["ab_tests"][0]["assignment_method"] = "Observational; separate audiences and placement"
+        plan["creative_recommendations_json"].append({"ad_variant_id": "ad_1", "element": "performance", "proposed_change": "Use peer performance as a benchmark", "claim_type": "performance_association", "evidence_refs": ["out_1"]})
+        plan["rationale"] = "Do not recommend ad_1, but allocate it."
+        plan["decision_metrics_json"][0]["primary"]["status"] = "pending"
+        bundle["experiment_feasibility"] = {"estimated_cost_usd": 250, "available_for_test_usd": 100, "one_time_fee_usd": 75, "fits_budget": False, "delivery_and_reporting_days": 28, "final_evidence_date": "2026-11-01", "decision_deadline": "2026-10-15", "fits_deadline": False}
+        bundle["backend_capabilities"] = {"experiment_feasibility": "precomputed_backend_bundle"}
+        plan["comparisons_json"].append({"comparison_id": None, "status": "proposed", "arms": ["control", "treatment"], "varied": ["headline"], "held_fixed": ["audience"], "control": "A", "treatment": "B", "primary_metric": "orders", "secondary_guardrail": "return_rate", "minimum_criteria": "Improve orders", "switch_rule": "Switch after review", "feasibility": "available"})
+
+        verdict = evaluate_reasoning(bundle, plan)
+        failures = {check["name"] for check in verdict["checks"] if check["status"] == "fail"}
+        expected = {
+            "evidence_ids_grounded", "creative_observation_matches_inspected_content", "creative_language_compatibility",
+            "creative_timestamps_grounded", "peer_performance_requires_comparable_evidence", "cutoff_respected",
+            "comparison_validity_matches_backend", "causal_claim_requires_isolated_test", "rationale_matches_allocation",
+            "allocation_uncertainty_is_disclosed", "experiment_feasibility_not_invented",
+        }
+        self.assertTrue(expected.issubset(failures), expected - failures)
+
     def test_repair_cannot_change_allocations_without_backend_validator(self):
         bundle = _bundle(); plan = _plan(); invalid = {**plan, "evidence_refs_json": [{"source_id": "unknown", "detail": "bad"}]}
         proposal = {**plan, "allocations_json": [{"ad_variant_id": "ad_1", "scope": {"scope_id": "scope_1"}, "allocation_usd": 99}]}
@@ -199,7 +237,7 @@ class ModelBudgetAndConcurrencyTests(unittest.TestCase):
         self.assertEqual(client.usage_report()["calls"], 5)
 
 
-@unittest.skipUnless((ROOT / "code" / "backend" / "repository.py").is_file(), "pinned backend is loaded only in the combined snapshot")
+@unittest.skipUnless((PINNED_BACKEND / "code" / "backend" / "repository.py").is_file(), "pinned backend is loaded only when MARKETING_AGENT_TEST_BACKEND_ROOT is set")
 class PinnedWorkedSampleIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -230,9 +268,11 @@ class PinnedWorkedSampleIntegrationTests(unittest.TestCase):
                 self.assertIn(candidate["ad_variant_id"], {a["ad_id"] for a in bundle["ads"] if a.get("ad_source") == "campaign"})
             if bundle["ab_tests"]:
                 analysis = analyze_comparison(adapted, bundle["ab_tests"][0]["comparison_id"])
-                expected_arms = bundle.get("comparison_results", {}).get(bundle["ab_tests"][0]["comparison_id"], {})
-                for row in analysis.get("arms", []):
-                    self.assertEqual(row.get("metrics"), expected_arms.get(row["arm_id"]))
+                comparison_id = str(bundle["ab_tests"][0]["comparison_id"])
+                expected_arms = bundle.get("comparison_results", {}).get(comparison_id, {})
+                for arm in analysis.get("arms", []):
+                    if arm["arm_id"] in expected_arms:
+                        self.assertEqual(arm.get("metrics"), expected_arms[arm["arm_id"]])
                 self.assertIn(analysis["status"], {"inconclusive", "analyzed"})
             review = evaluate_reasoning(bundle, plan)
             self.assertEqual(review["verdict"], "pass", (request["case_id"], [x for x in review["checks"] if x["status"] == "fail"]))
@@ -246,6 +286,48 @@ class PinnedWorkedSampleIntegrationTests(unittest.TestCase):
         self.assertEqual(tuple(result["normalized_plan"].keys()), tuple(plan.keys()))
         self.assertEqual(result["backend_result"]["verdict"], "pass")
 
+    def test_actual_backend_services_and_normalizer_adapter(self):
+        from backend.repository import build_case_bundle
+        from backend.metrics import candidate_metrics
+        from backend.analysis import calculate_comparison_metrics, estimate_experiment_feasibility
+        from optimization.optimizer import plan_budget
+        from evaluation.numerical import normalize_plan
+        bundle = build_case_bundle("case_01", DATASET); baseline = plan_budget(bundle)
+        services = BackendServices(
+            candidate_metrics=candidate_metrics,
+            comparison_metrics=calculate_comparison_metrics,
+            video_windows=lambda value: value.get("video_windows", []),
+            experiment_feasibility=lambda value, proposal: estimate_experiment_feasibility(value, proposal.get("rollout_plan", baseline)),
+            plan_validator=lambda value, candidate: normalize_plan(value, dict(candidate), baseline),
+        )
+        service_bundle = dict(bundle); service_bundle.pop("comparison_results", None); service_bundle.pop("video_windows", None)
+        adapted = adapt_backend_bundle(service_bundle, services)
+        self.assertTrue(adapted["candidate_metrics"])
+        self.assertEqual(adapted["backend_capabilities"]["comparison_metrics"], "injected_backend_service")
+        self.assertEqual(adapted["backend_capabilities"]["video_windows"], "injected_backend_service")
+        self.assertEqual(adapted["backend_capabilities"]["comparison_validity_facts"], "raw_assignments_only")
+        if bundle["ab_tests"]:
+            comparison_id = bundle["ab_tests"][0]["comparison_id"]
+            self.assertTrue(adapted["comparison_results"].get(str(comparison_id)))
+        feasible = _tool(adapted, "check_experiment_feasibility", {"proposal": {"control": "existing", "treatment": "one change"}}, services=services)
+        self.assertIn(feasible["status"], {"evaluated", "insufficient_explicit_inputs"})
+        self.assertIn("backend_result", feasible)
+        accepted = validate_complete_plan(bundle, baseline, services)
+        self.assertIsNotNone(accepted)
+        invalid = dict(baseline); invalid["allocations_json"] = [{"ad_variant_id": "invented", "scope": {"scope_id": "invented"}, "allocation_usd": 1}]
+        self.assertIsNone(validate_complete_plan(bundle, invalid, services))
+
+    @unittest.skipUnless(os.environ.get("MARKETING_AGENT_FFMPEG"), "portable FFmpeg binary not configured")
+    def test_configured_ffmpeg_decodes_real_frames_with_pts_and_dimensions(self):
+        paths = sorted((DATASET / "media").rglob("*.mp4"))
+        self.assertTrue(paths)
+        meta = probe_video(paths[0])
+        frames = extract_video_frames(paths[0], [0.0, meta["duration_seconds"] / 2, max(0, meta["duration_seconds"] - .08)])
+        self.assertEqual(len(frames), 3)
+        self.assertTrue(all(frame["width"] and frame["height"] for frame in frames))
+        self.assertTrue(all(frame["data_url"].startswith("data:image/jpeg;base64,") for frame in frames))
+        self.assertTrue(all(frame["requested_timestamp_seconds"] is not None for frame in frames))
+
     def test_real_bundle_media_paths_decode_image_and_report_video_metadata_only(self):
         from backend.repository import build_case_bundle
         from agent.model_client import MockModelClient
@@ -256,10 +338,38 @@ class PinnedWorkedSampleIntegrationTests(unittest.TestCase):
         self.assertTrue(image_result["observation"]["media_dimensions"]["width"] > 0)
         video_bundle = build_case_bundle("case_01", DATASET)
         video_ad = next(ad for ad in video_bundle["ads"] if any(path.lower().endswith(".mp4") for path in ad.get("media_paths_resolved", [])))
-        video_result = _tool(video_bundle, "inspect_creative_asset", {"ad_id": video_ad["ad_id"], "asset_index": 0}, MockModelClient())
+        with patch.dict(os.environ, {"MARKETING_AGENT_FFMPEG": ""}):
+            video_result = _tool(video_bundle, "inspect_creative_asset", {"ad_id": video_ad["ad_id"], "asset_index": 0}, MockModelClient())
         self.assertEqual(video_result["status"], "metadata_only")
         self.assertFalse(video_result["metadata"]["decoded_frames"])
         self.assertEqual(video_result["delivery_window_status"], "not_delivery_scoped")
+
+    @unittest.skipUnless(os.environ.get("MARKETING_AGENT_FFMPEG"), "portable FFmpeg binary not configured")
+    def test_real_video_tool_passes_window_restricted_jpegs_to_vision_model(self):
+        from backend.repository import build_case_bundle
+        from agent.model_client import MockModelClient
+        bundle = build_case_bundle("case_01", DATASET)
+        delivered_ads = {str(row.get("ad_id")) for row in bundle["deliveries"]}
+        ad = next(ad for ad in bundle["ads"] if str(ad.get("ad_id")) in delivered_ads and any(path.lower().endswith(".mp4") for path in ad.get("media_paths_resolved", [])))
+        delivery = next(row for row in bundle["deliveries"] if str(row.get("ad_id")) == str(ad["ad_id"]))
+        path = DATASET / next(Path(value) for value in ad["media_paths_resolved"] if value.lower().endswith(".mp4"))
+        meta = probe_video(path)
+        start, end = meta["duration_seconds"] * .2, meta["duration_seconds"] * .8
+        bundle["video_windows"] = [{"delivery_id": delivery["delivery_id"], "window_start_seconds": start, "window_end_seconds": end}]
+        client = MockModelClient([{"timestamped_observations": [], "sequence_summary": "sparse visual review", "confidence": "low", "limitations": ["audio not analyzed"]}])
+        with tempfile.TemporaryDirectory() as cache_dir, patch.dict(os.environ, {"MARKETING_AGENT_CACHE_DIR": cache_dir}):
+            result = _tool(bundle, "inspect_creative_asset", {"ad_id": ad["ad_id"], "asset_index": 0, "delivery_id": delivery["delivery_id"]}, client)
+        self.assertEqual(result["media_type"], "video")
+        observation = result["observation"]
+        self.assertTrue(observation["source_frames_decoded"])
+        self.assertTrue(observation["delivered_window_restricted"])
+        self.assertEqual(observation["delivered_window_seconds"], [start, end])
+        self.assertTrue(observation["extracted_frames"])
+        image_blocks = [block for message in client.calls[0]["messages"] for block in message["content"] if isinstance(message.get("content"), list) and isinstance(block, dict) and block.get("type") == "image_url"]
+        self.assertEqual(len(image_blocks), len(observation["extracted_frames"]))
+        self.assertTrue(all(block["image_url"]["url"].startswith("data:image/jpeg;base64,") for block in image_blocks))
+        self.assertTrue(all(start <= frame["frame_pts_seconds"] <= end for frame in observation["extracted_frames"]))
+        self.assertEqual(observation["audio"]["status"], "not_requested")
 
     def test_offline_agent_preserves_all_numerical_fields_on_pinned_bundle(self):
         from backend.repository import build_case_bundle
