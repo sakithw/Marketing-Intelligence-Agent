@@ -88,3 +88,35 @@ Mock results measure harness and schema behavior only. A live benchmark must use
 For the complete challenge transcript, follow `agent_trace_instructions.md` in the repository root. Select the Codex rollout JSONL whose metadata matches the `C:\Project\Other\Marketing-Agent-B` checkout and this session, stage it under `agent-trace/codex/`, inspect for secrets/private data, then package it with the canonical `log.txt`. This working session is still active; its completed raw rollout can only be copied after the session closes. No trace export is included or claimed in this repository change.
 
 Round 05 trace attribution found the active rollout's recorded working directory is the A checkout, despite the task being assigned to CODEX B. It is not claimed as a verified B-checkout trace. Resolve the session/workspace attribution before exporting it; do not rename or relabel it to imply a different checkout.
+
+## Round 06: Gemini implementation, quotas, and verified evidence
+
+CODEX A integrated a Gemini option in commit `d47644b329eae1809b9138ef050626f93fb646f9`. The code uses Google's OpenAI-compatible `/v1beta/openai/chat/completions` endpoint, Bearer authentication from an environment variable, JSON object response mode, and optional OpenAI-style tool calls. Free-only mode pins text, reasoning and vision to `gemini-3.8-flash` and has no fallback. It is guarded by a local opt-in, free-tier confirmation flag, exact endpoint/key/model settings, positive configured RPS and zero configured model prices. This describes a configuration assertion; it does not authenticate the Google project tier, disable Google billing, or prove that a request was free.
+
+Current official Gemini pricing lists Gemini 3.8 Flash Standard free-tier token access, while paid-tier rates and model/account quotas are separate and can change. The Gemini API limits are project/model-specific (RPM, TPM and RPD), so use the AI Studio quota page for the exact project and stop at an explicit request/token/day ceiling. A's `GuardedModelClient` paces each logical model call, but retries happen in the inner client; the independent Round 06 review recommends pacing each provider attempt. The usage reporter records returned token details, but free-only forces the estimate to zero from local configuration. Treat that number as a configured free-tier estimate until verified against billing/usage; keep billing disabled if paid charges are prohibited. See the [Round 06 independent audit](ROUND06_INDEPENDENT_AUDIT.md#reviewed-gemini-implementation-d47644b).
+
+No model credentials were detected by name in this audit environment; no API call, benchmark, or production-quality claim was made. Offline mocks measure wiring and evaluator behavior only. The B intelligence suite passed 58 tests; the pinned combined numerical/integration/intelligence suite passed 97 tests with one optional Pillow skip. The earlier 37-sample test checks actual bundles and plan shapes, not semantic equivalence to reference answers.
+
+## Round 06 interview practice questions
+
+1. **Why hybrid AI and deterministic optimization?** Describe model work as request interpretation, evidence selection, creative inspection, comparison explanation and rationale. The optimizer and validator own spend, eligibility, caps, arithmetic and stable identifiers.
+2. **How is Gemini connected?** Explain the configurable OpenAI-compatible endpoint, environment-only key, JSON-object mode, optional tools, bounded retries and no fallback in free-only mode. Be precise that API compatibility is code-inspected/offline-tested here, not a live quality benchmark.
+3. **How do you manage free quotas?** Read model/project RPM, TPM and RPD from AI Studio, limit every attempt and total run volume, cap concurrency, cache analysis and stop on 429/quota conditions. Explain that zero local prices and `FREE_TIER_CONFIRMED` do not verify billing mode; billing must remain disabled for a no-charge constraint.
+4. **What role does the evaluator play?** Independent checks cover schema, references, `as_of`, metric labels, eligibility and capacity, secondary limits, creative evidence, comparison quality, experiment feasibility and rationale. Numerical plan normalization/validation is a separate backend gate.
+5. **How does multimodal inspection work?** Inspect catalog text and CTA directly; decode local images; extract sparse timestamped, delivered-window video frames and pass those images to a vision model when supported. Cite exact ad/source/frame. State that unseen frames, transitions, audio and brand semantics beyond evidence are limitations.
+6. **How are causal A/B claims validated?** Check arm assignment/exposure/delivery, one isolated factor, same scope/audience/channel/window, settled outcomes by cutoff and denominators. Otherwise call the result descriptive/inconclusive and do not claim causation.
+7. **What happens when evidence is missing?** Distinguish pending, unavailable, partial and measured zero; preserve `null`; exclude future records; reject unresolved source IDs; do not fill gaps with general marketing assumptions.
+8. **What happens on model errors?** Bound timeouts, concurrency, retries, tool calls and repairs; redact errors; fail closed into review/error state on malformed output or exhausted quota. Ensure retry pacing and day quotas are enforced per provider attempt.
+9. **What evidence supports quality claims?** Explain exactly what was measured: media decode and image payload wiring; 58 offline intelligence tests; 97 combined pinned tests with one optional skip; 37 worked-sample bundle/plan-shape checks. None establishes live semantic quality or model benchmark ranking.
+10. **How were AI coding tools used?** Explain code review, implementation/test drafting and documentation support. Cite the actual local commit/log and only export authentic completed traces. Do not claim the A-cwd rollout files are B-checkout traces.
+11. **What remains incomplete?** The Round 05 brief lookup defect, absent 302/198 artifact, no verified production FFmpeg install, no live model benchmark, no real scored outputs or reports, empty live submission slots, and unresolved B rollout attribution.
+
+## Round 06 reproducibility commands
+
+From the B checkout, point `PYTHONPATH` at B `code` and a pinned read-only A+B integration snapshot; set `MARKETING_AGENT_TEST_BACKEND_ROOT` and `MARKETING_AGENT_FFMPEG` to that snapshot and its trusted local test binary. Then run:
+
+```powershell
+python -B -m unittest discover -s code\tests\intelligence -p 'test_*.py' -v
+```
+
+For the established combined baseline, run `python -B code\tests\run_all.py` from the pinned snapshot with B `code` first on `PYTHONPATH`. Round 06 results are recorded in the independent audit. The old FFmpeg 4.2.2 imageio fixture is test-only. The current Gyan FFmpeg 9.1 build was not downloaded and checksum-verified locally in this round; do not report it as installed.
