@@ -11,7 +11,7 @@ $ExpectedBaseCommit = $KnownRound02Commit
 $OwnedPrefixes = @(
     'code/agent/', 'code/creative/', 'code/comparisons/', 'code/prompts/',
     'code/tests/intelligence/', 'code/evaluation/reasoning.py',
-    'code/docs/AI_SUBSYSTEM_IMPLEMENTATION.md'
+    'code/evaluation/benchmark.py', 'code/docs/AI_SUBSYSTEM_IMPLEMENTATION.md'
 )
 
 function Invoke-Git([string]$Repo, [string[]]$GitArgs) {
@@ -38,18 +38,18 @@ if (-not (Test-Path -LiteralPath $MainRepo -PathType Container) -or
 }
 
 $marker = Get-Content -LiteralPath $HandoffMarker -Raw -Encoding UTF8 | ConvertFrom-Json
-$handoffStatus = [string]$marker.handoff_status
+$handoffStatus = [string]$marker.status
 if ($handoffStatus -ne 'ready') { throw "Handoff status must be 'ready'; found '$handoffStatus'." }
-$base = [string]$marker.base_commit
+$base = [string]$marker.round02_base_commit
 if ($base -ne $ExpectedBaseCommit) {
     throw "Marker base '$base' does not match the known Round 02 commit '$ExpectedBaseCommit'."
 }
-$commits = @($marker.verified_b_only_commit_hashes)
+$commits = @($marker.verified_b_only_commits | ForEach-Object { [string]$_.commit })
 if ($commits.Count -eq 0) { throw 'Marker has no verified_b_only_commit_hashes.' }
-if ($null -eq $marker.test_results -or [string]::IsNullOrWhiteSpace([string]$marker.test_results)) {
+if ($null -eq $marker.tests -or @($marker.tests).Count -eq 0) {
     throw 'Marker must include nonempty test_results.'
 }
-if (@($commits | Where-Object { $_ -notmatch '^[0-9a-f]{40}$' }).Count -gt 0) {
+if (@($commits | Where-Object { $_ -notmatch '^[0-9a-f]{7,40}$' }).Count -gt 0) {
     throw 'Marker contains an invalid commit hash.'
 }
 
@@ -58,13 +58,22 @@ Assert-CleanMain $AgentBRepo
 $bHead = (Invoke-Git $AgentBRepo @('rev-parse', 'HEAD') | Out-String).Trim()
 $bCommits = (Invoke-Git $AgentBRepo @('rev-list', '--first-parent', 'main') | ForEach-Object { [string]$_ })
 if ($base -notin $bCommits) { throw 'The known Round 02 commit is not on CODEX B main ancestry.' }
+$pinnedBackend = [string]$marker.pinned_backend_commit
+$mainHead = (Invoke-Git $MainRepo @('rev-parse', 'HEAD') | Out-String).Trim()
+if (-not $pinnedBackend -or $pinnedBackend -notmatch '^[0-9a-f]{40}$') {
+    throw 'Marker must include a full pinned_backend_commit hash.'
+}
+Invoke-Git $MainRepo @('merge-base', '--is-ancestor', $pinnedBackend, $mainHead) | Out-Null
+$actualChangedFiles = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
 foreach ($commit in $commits) {
-    if ($commit -notin $bCommits) { throw "Listed commit $commit is not reachable from CODEX B main." }
-    Invoke-Git $AgentBRepo @('merge-base', '--is-ancestor', $base, $commit) | Out-Null
-    $changed = Invoke-Git $AgentBRepo @('diff-tree', '--no-commit-id', '--name-only', '-r', $commit)
+    $fullCommit = (Invoke-Git $AgentBRepo @('rev-parse', "$commit^{commit}") | Out-String).Trim()
+    if ($fullCommit -notin $bCommits) { throw "Listed commit $commit is not reachable from CODEX B main." }
+    Invoke-Git $AgentBRepo @('merge-base', '--is-ancestor', $base, $fullCommit) | Out-Null
+    $changed = Invoke-Git $AgentBRepo @('diff-tree', '--no-commit-id', '--name-only', '-r', $fullCommit)
     if (-not $changed) { throw "Commit $commit has no changed paths." }
     foreach ($path in $changed) {
+        [void]$actualChangedFiles.Add([string]$path)
         $allowed = $false
         foreach ($prefix in $OwnedPrefixes) {
             if ([string]$path -like "$prefix*") { $allowed = $true; break }
@@ -72,16 +81,22 @@ foreach ($commit in $commits) {
         if (-not $allowed) { throw "Commit $commit changes non-B-owned path '$path'." }
     }
 }
+$declaredChangedFiles = @($marker.changed_files | ForEach-Object { [string]$_ } | Sort-Object -Unique)
+$actualChangedFilesSorted = @($actualChangedFiles | Sort-Object)
+if (($declaredChangedFiles -join "`n") -ne ($actualChangedFilesSorted -join "`n")) {
+    throw 'Marker changed_files does not match the verified commit path set.'
+}
 
 # Transfer objects locally; no remote is contacted and no push is performed.
 Invoke-Git $MainRepo @('fetch', $AgentBRepo, 'main') | Out-Null
 foreach ($commit in $commits) {
-    Invoke-Git $MainRepo @('cat-file', '-e', "$commit^{commit}") | Out-Null
+    $fullCommit = (Invoke-Git $AgentBRepo @('rev-parse', "$commit^{commit}") | Out-String).Trim()
+    Invoke-Git $MainRepo @('cat-file', '-e', "$fullCommit^{commit}") | Out-Null
     try {
-        Invoke-Git $MainRepo @('cherry-pick', $commit) | Out-Host
+        Invoke-Git $MainRepo @('cherry-pick', $fullCommit) | Out-Host
     } catch {
         & git -c "safe.directory=$MainRepo" -C $MainRepo cherry-pick --abort 2>$null | Out-Null
-        throw "Cherry-pick stopped safely at $commit. Resolve manually on main, then rerun verification. $_"
+        throw "Cherry-pick stopped safely at $fullCommit. Resolve manually on main, then rerun verification. $_"
     }
 }
 
