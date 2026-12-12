@@ -38,21 +38,25 @@ The deterministic semantic evaluator checks output fields, evidence IDs and date
 
 ### What happens when a model fails?
 
-The model client parses structured JSON, bounds request time, concurrency, output tokens, and retries, and retries eligible transport, rate-limit, or server errors. Missing credentials fail before network access. Tool count and repair count are bounded. Invalid structured output or exhausted retries becomes an explicit failure/review condition; it is not silently treated as evidence.
+The model client parses structured JSON, bounds request time, concurrency, output tokens, and retries, and retries eligible transport, rate-limit, or server errors. Missing credentials fail before network access. Tool count is bounded. Runtime configuration permits zero or one semantic repair; zero disables the second correction call, and one is capped by the agent's single-repair maximum. Invalid structured output or exhausted retries becomes an explicit failure/review condition; it is not silently treated as evidence.
 
 ### How are token use and cost controlled?
 
 Evidence context is selected through tools and deduplicated before model calls. Creative analysis is selective and cached by asset contents, model identity, prompt/settings, and video time window. Concurrent requests share one cache computation. The client records provider token counts when returned and can enforce a configured price-based cost ceiling. Without configured pricing, model IDs, and provider credentials, real cost and token savings cannot be claimed.
 
-### What did the Round 04 media and model checks establish?
+### What did the media and model checks establish?
 
-Using a locally verified FFmpeg executable, the smoke sweep decoded 28/28 supplied MP4 files and extracted 84 opening/middle/closing JPEG frames with decoder timestamps. An integration test verifies timestamped frames inside a delivered window are passed as image data URLs to a mock vision client. This verifies media decoding and request wiring, not semantic model accuracy. There was no configured model runtime, so there were no live benchmark scores or provider comparisons.
+Round 04's media inventory decoded 28/28 supplied MP4 files and extracted 84 opening/middle/closing JPEG frames with decoder timestamps using a locally verified FFmpeg test fixture. Round 05 rechecked representative real-frame extraction, delivered-window enforcement, and JPEG image payload wiring against A's pinned backend. This verifies decoding and request construction, not semantic model accuracy. The fixture is old FFmpeg 4.2.2 and is not recommended for production. The 2026-12-12 audit found FFmpeg 9.1 Gyan.dev Windows essentials as a maintained production candidate and recorded its version/checksum verification and install commands in [the Round 05 quality audit](ROUND05_QUALITY_AUDIT.md#production-video-decoder). A partial archive download failed ZIP/integrity checks and was not used. No model API credentials were configured, so there are no live benchmark scores or provider comparisons.
+
+### What happened to the 20 rejected mock cases?
+
+All 20 rejected cases point to the same missing-brief warning for `campaign_11`. The Barnes & Noble brief exists, but A's brief filename normalization failed to match `Barnes & Noble` with `barnes-and-noble.md`. The evaluator correctly rejected recommendations built from a bundle with no brief; do not relax that safeguard. The generic mock response did not cause the backend lookup error and does not establish semantic quality. B also corrected a report check-name mismatch and backend interface gaps discovered during the Round 05 integration audit. See the [full case-by-case audit](ROUND05_QUALITY_AUDIT.md#rejected-mock-cases).
 
 ### What are the main limitations?
 
 - Sparse frame sampling can miss short events or transitions; no audio model is configured.
 - A dedicated rotated-video test asset was unavailable; default FFmpeg autorotation was used, and output dimensions varied across portrait and landscape media.
-- The tested local FFmpeg binary was an older 32-bit build used only for smoke verification. Production must install and pin a maintained trusted decoder.
+- The tested FFmpeg 4.2.2 binary was an older 32-bit fixture used only for smoke verification. The maintained production candidate was identified, but its archive could not be downloaded and verified in this environment.
 - The semantic evaluator uses conservative string/structure checks and cannot prove all free-text claims true.
 - No live model quality, latency, or cost comparison was possible without authorized runtime configuration.
 - Deterministic comparison validity is only as strong as the backend service facts supplied; raw assignment records alone are not equivalent to an audited experiment.
@@ -82,3 +86,5 @@ python -B -m evaluation.benchmark --mode mock --output "$env:TEMP\marketing-agen
 Mock results measure harness and schema behavior only. A live benchmark must use an authorized API credential, explicit spend approval, a configured endpoint/model, and the documented live-benchmark opt-in. Record the exact model IDs, run parameters, provider token usage, price schedule, failures, and evaluator output; do not compare unmeasured model quality.
 
 For the complete challenge transcript, follow `agent_trace_instructions.md` in the repository root. Select the Codex rollout JSONL whose metadata matches the `C:\Project\Other\Marketing-Agent-B` checkout and this session, stage it under `agent-trace/codex/`, inspect for secrets/private data, then package it with the canonical `log.txt`. This working session is still active; its completed raw rollout can only be copied after the session closes. No trace export is included or claimed in this repository change.
+
+Round 05 trace attribution found the active rollout's recorded working directory is the A checkout, despite the task being assigned to CODEX B. It is not claimed as a verified B-checkout trace. Resolve the session/workspace attribution before exporting it; do not rename or relabel it to imply a different checkout.
