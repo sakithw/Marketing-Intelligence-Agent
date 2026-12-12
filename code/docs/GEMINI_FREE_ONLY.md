@@ -40,7 +40,7 @@ $env:MARKETING_AGENT_MODEL_PRICES_AS_OF = '2026-12-13'
 if (-not $env:MARKETING_AGENT_RATE_LIMIT_RPS) { throw 'Set MARKETING_AGENT_RATE_LIMIT_RPS to the current project-verified Free Tier limit first.' }
 python -B code\main.py --validate-config
 if ($LASTEXITCODE -ne 0) { throw 'Runtime preflight failed; no live test was started.' }
-python -B code\main.py --agent-case-id case_01 --report-dir .local\gemini-free-pilot --max-run-cost-usd 0.01
+python -B code\main.py --agent-case-id case_01 --report-dir .local\gemini-free-pilot --max-run-cost-usd 0
 ```
 
 The first command is offline and must report `valid: true`. The second uses

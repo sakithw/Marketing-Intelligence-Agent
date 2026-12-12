@@ -16,11 +16,13 @@ python -B code\main.py --check-all
 python -B code\main.py --mock-agent-case-id case_01
 ```
 
-The mock command verifies wiring only. It does not produce a genuine model
-analysis. For optional image decode and resize support, create an isolated
-environment and install `code/requirements-media.txt`. Video frame extraction
-requires externally installed `ffmpeg` and `ffprobe`; both were unavailable in
-the verified development environment.
+The mock command verifies wiring only. Its evaluator response is deliberately
+`needs_review`, so the case is rejected and the command exits 2; it never
+fabricates a passing verdict or produces scored output. For optional image
+decode and resize support, create an isolated environment and install
+`code/requirements-media.txt`. Video frame extraction requires externally
+installed `ffmpeg` and `ffprobe`; both were unavailable in the verified
+development environment.
 
 ## Windows runtime configuration
 

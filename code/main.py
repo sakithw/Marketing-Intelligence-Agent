@@ -23,13 +23,47 @@ from urllib.parse import urlsplit
 
 from backend.repository import DatasetError, build_case_bundle
 from backend.runtime import GuardedModelClient
-from agent.model_client import ModelClient, ModelConfig, MockModelClient
+from agent.model_client import ModelClient, ModelConfig, MockModelClient, ModelResponse
 from contracts.output import OUTPUT_COLUMNS
 from evaluation.numerical import validate_plan
 from evaluation.pipeline import run_agent_case
 from evaluation.batch import run_agent_batch, execution_fingerprint
 from evaluation.reporting import write_development_reports
 from optimization.optimizer import plan_budget
+
+
+class OfflineMockAgentClient(MockModelClient):
+    """Task-aware wiring fixture that never claims semantic evaluation passed."""
+
+    def __init__(self):
+        super().__init__()
+
+    def complete(self, messages, **kwargs):
+        self.calls.append({"messages": list(messages), **kwargs})
+        task = kwargs.get("task", "text")
+        if task == "evaluation":
+            value = {"verdict": "needs_review", "checks": [{
+                "name": "offline_mock_cannot_evaluate_quality",
+                "status": "needs_review",
+                "severity": "high",
+                "explanation": "A mock response is not an independent semantic evaluation.",
+            }]}
+        else:
+            value = {
+                "creative_recommendations_json": [],
+                "comparisons_json": [],
+                "evidence_refs_json": [],
+                "rationale": "Offline mock response; no campaign recommendation was evaluated.",
+            }
+        return ModelResponse(json.dumps(value, ensure_ascii=False), model="OFFLINE_MOCK")
+
+    def usage_report(self):
+        return {
+            "calls": len(self.calls), "mock_calls": len(self.calls), "provider_calls": 0,
+            "requests": len(self.requests), "input_tokens": None, "output_tokens": None,
+            "total_tokens": None, "estimated_cost_usd": None,
+            "note": "Offline mock; token usage is unavailable and no provider was called.",
+        }
 
 
 def _read_cases(dataset_dir: Path, samples: bool) -> list[str]:
@@ -65,6 +99,8 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         errors.append("Retry limit must be nonnegative and repair limit must be 0 or 1.")
     if config.rate_limit_rps < 0:
         errors.append("Rate limit must be nonnegative.")
+    if not config.free_only:
+        errors.append("FREE_ONLY must be enabled for live application calls; paid provider routing is disabled.")
     if config.free_only:
         from agent.model_client import GEMINI_FREE_MODEL, GEMINI_OPENAI_BASE_URL
         if not config.free_tier_confirmed:
@@ -101,11 +137,11 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
     cap_value = max_run_cost_usd if max_run_cost_usd is not None else config.max_cost_usd
     try:
         cost_cap = Decimal(str(cap_value)) if cap_value is not None else None
-        if cost_cap is not None and (not cost_cap.is_finite() or cost_cap <= 0):
+        if cost_cap is not None and (not cost_cap.is_finite() or cost_cap < 0 or (cost_cap == 0 and not config.free_only)):
             raise InvalidOperation
     except (InvalidOperation, ValueError, TypeError):
         cost_cap = None
-        errors.append("Provide a positive, finite USD run cap using --max-run-cost-usd or MARKETING_AGENT_MAX_COST_USD.")
+        errors.append("Provide a finite USD run cap using --max-run-cost-usd or MARKETING_AGENT_MAX_COST_USD (zero is allowed only in FREE_ONLY mode).")
     if cost_cap is None:
         errors.append("An explicit maximum run cost is required before any live call.")
     selected_models = sorted({name for name in (config.text_model, config.vision_model, config.reasoning_model, config.fallback_model, *(config.model_for(task) for task in ("reasoning", "evaluation", "image"))) if name})
@@ -307,10 +343,7 @@ def main(argv: list[str] | None = None) -> int:
             if not case_ids or len(case_ids) != len(set(case_ids)):
                 parser.error("AI batch case IDs must be nonempty and unique.")
             if args.mock_agent_cases:
-                client = MockModelClient([response for _ in case_ids for response in (
-                    {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock-only development response."},
-                    {"verdict": "pass", "checks": []},
-                )])
+                client = OfflineMockAgentClient()
                 config = None
             else:
                 config = ModelConfig.from_env()
@@ -336,10 +369,7 @@ def main(argv: list[str] | None = None) -> int:
             case_id = args.agent_case_id or args.mock_agent_case_id
             bundle = build_case_bundle(case_id, dataset_dir)
             if args.mock_agent_case_id:
-                client = MockModelClient([
-                    {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock-only integration response; no live creative or campaign reasoning was performed."},
-                    {"verdict": "pass", "checks": []},
-                ])
+                client = OfflineMockAgentClient()
             else:
                 config = ModelConfig.from_env()
                 config_check = validate_runtime_config(config, max_run_cost_usd=args.max_run_cost_usd)

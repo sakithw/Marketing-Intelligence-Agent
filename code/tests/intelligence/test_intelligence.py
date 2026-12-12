@@ -12,7 +12,7 @@ from comparisons.analysis import analyze_comparison,classify_test_feasibility
 from creative.cache import AnalysisCache
 from creative.media import MediaUnavailable,encode_image,select_video_timestamps,probe_video
 from evaluation.reasoning import evaluate_reasoning,evaluate_with_repair
-from main import validate_runtime_config
+from main import OfflineMockAgentClient,validate_runtime_config
 
 class Response:
  def __init__(self,data,status=200): self.data=data; self.status=status
@@ -108,9 +108,12 @@ class ModelClientTests(unittest.TestCase):
    with self.assertRaisesRegex(ModelAPIError,'zero-price'):
     ModelClient(nonzero,opener=lambda *a,**k:self.fail('nonzero price must not call network')).complete([])
  def test_free_only_runtime_preflight_requires_confirmed_project_and_rate(self):
-  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_COST_USD':'0.01','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13'}
+  unchecked=validate_runtime_config(ModelConfig.from_env({}),env={})
+  self.assertFalse(unchecked['valid']); self.assertTrue(any('FREE_ONLY must be enabled' in error for error in unchecked['errors']))
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_COST_USD':'0.00','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13'}
   checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
   self.assertTrue(checked['valid'],checked['errors']); self.assertEqual(checked['network_calls_made'],0)
+  self.assertEqual(checked['max_run_cost_usd'],'0.00')
   self.assertNotIn('private-test-placeholder',json.dumps(checked))
   env.pop('MARKETING_AGENT_FREE_TIER_CONFIRMED')
   checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
@@ -155,6 +158,18 @@ class ModelClientTests(unittest.TestCase):
 class AgentAndEvaluationTests(unittest.TestCase):
  def setUp(self): self.tmp=tempfile.TemporaryDirectory(); self.env=patch.dict(os.environ,{'MARKETING_AGENT_TRACE_DIR':self.tmp.name,'MARKETING_AGENT_CACHE_DIR':self.tmp.name+'\\cache'}); self.env.start()
  def tearDown(self): self.env.stop(); self.tmp.cleanup(); set_allocation_validator(None)
+ def test_offline_cli_mock_never_fabricates_pass_or_exhausts_responses(self):
+  from evaluation.pipeline import run_agent_case
+  client=OfflineMockAgentClient(); result=run_agent_case(bundle(),client)
+  self.assertEqual(result['status'],'validation_failed')
+  self.assertEqual(result['evaluation']['reasoning']['model_review']['verdict'],'needs_review')
+  self.assertTrue(result['evaluation']['model_review_available'])
+  for _ in range(4):
+   review,_=client.complete_json([],task='evaluation')
+   self.assertEqual(review['verdict'],'needs_review')
+  self.assertGreater(client.usage_report()['mock_calls'],2)
+  self.assertEqual(client.usage_report()['provider_calls'],0)
+  self.assertIsNone(client.usage_report()['total_tokens'])
  def test_safe_tools_and_prompt_injection_boundary(self):
   response=ModelResponse('',[{'id':'t','name':'unknown_sql','arguments':{'query':'DROP TABLE ads'}}])
   result={'creative_recommendations_json':[],'comparisons_json':[],'evidence_refs_json':[{'source_id':'out_1','detail':'outcome'}],'rationale':'Supported by source out_1.'}
