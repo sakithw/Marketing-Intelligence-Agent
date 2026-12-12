@@ -230,7 +230,9 @@ class PinnedWorkedSampleIntegrationTests(unittest.TestCase):
                 self.assertIn(candidate["ad_variant_id"], {a["ad_id"] for a in bundle["ads"] if a.get("ad_source") == "campaign"})
             if bundle["ab_tests"]:
                 analysis = analyze_comparison(adapted, bundle["ab_tests"][0]["comparison_id"])
-                self.assertNotIn("metrics", {key for row in analysis.get("arms", []) for key in row})
+                expected_arms = bundle.get("comparison_results", {}).get(bundle["ab_tests"][0]["comparison_id"], {})
+                for row in analysis.get("arms", []):
+                    self.assertEqual(row.get("metrics"), expected_arms.get(row["arm_id"]))
                 self.assertIn(analysis["status"], {"inconclusive", "analyzed"})
             review = evaluate_reasoning(bundle, plan)
             self.assertEqual(review["verdict"], "pass", (request["case_id"], [x for x in review["checks"] if x["status"] == "fail"]))

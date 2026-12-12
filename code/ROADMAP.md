@@ -5,7 +5,7 @@ requirements in `AGENTS.md`, `problem_statement.md`, and `SUBMISSION.md` take
 priority over implementation preferences. Participant-facing files under
 `dataset/` are inputs and must remain unchanged.
 
-## Round 03 integration status (2026-12-12)
+## Round 04 production integration status (2026-12-12)
 
 - Phases 01-04 have verified implementation. Phase 05 has a deterministic
   greedy baseline, supported constraints and sample regression, but not a
@@ -20,10 +20,20 @@ priority over implementation preferences. Participant-facing files under
   metric rows. The numerical smoke baseline remains 500/500.
 - Phase 11 has resumable, fingerprinted development batch support, but no final
   500-case AI run, `output.csv`, submission reports, or upload was performed.
-- Phase 12 remains open. A live Orchestrate MCP contract currently reports
-  different JSON-column names than this checkout's official starter contract;
-  resolve that before final CSV generation. Environment-specific model pricing,
-  optional media binaries, and final Codex trace export also remain open.
+- CODEX B Round 03 commits 5f52ed0 and 2fb3f3c are imported locally. The Round 04
+  handoff marker has not yet arrived; no final scored run should use this
+  intelligence snapshot while verified improvements are pending.
+- The authenticated live MCP challenge identity is verified, but its overview
+  output tuple conflicts with the checked-out and current upstream starter
+  schema. An isolated export mapping exists; no final CSV is valid until the
+  challenge owner or authoritative validator confirms the tuple.
+- Runtime configuration validation and service wiring are being integrated.
+  No authorized API/model/cost configuration is present, and C: currently has
+  no reported free space, so post-import verification and the offline 500-case
+  rehearsal are pending. No final artifacts have been generated.
+- Phase 12 remains open. Private repository visibility must be verified through
+  an authenticated GitHub API before push. Final Codex trace exports and real
+  provider benchmarks remain unavailable.
 
 Reproduce combined offline checks with `python -B code\tests\run_all.py`,
 `python -B code\main.py --samples`, and `python -B code\main.py --check-all`.

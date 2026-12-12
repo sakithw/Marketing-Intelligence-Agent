@@ -90,6 +90,43 @@ def calculate_all_comparison_metrics(bundle: dict[str, Any]) -> dict[str, dict[s
     return {comparison_id: calculate_comparison_metrics(bundle, comparison_id) for comparison_id in comparison_ids}
 
 
+def comparison_validity(bundle: dict[str, Any], comparison_id: str) -> dict[str, Any]:
+    """Return deterministic assignment-integrity facts for one cutoff-visible test."""
+    cutoff = _date(bundle.get("as_of")) or date.min
+    rows = [row for row in bundle.get("ab_tests", []) if isinstance(row, dict)
+            and str(row.get("comparison_id")) == str(comparison_id)
+            and (not _date(row.get("reported_on")) or _date(row.get("reported_on")) <= cutoff)]
+    if not rows:
+        return {"status": "unavailable", "audit_flags": [], "delivery_ids": []}
+    known = {str(row.get("delivery_id")) for row in bundle.get("deliveries", [])
+             if isinstance(row, dict) and row.get("delivery_id")
+             and (_date(row.get("delivery_date")) or date.max) <= cutoff}
+    arms_by_delivery: dict[str, set[str]] = {}
+    flags: set[str] = set()
+    for row in rows:
+        delivery_id = str(row.get("delivery_id", ""))
+        if not delivery_id or delivery_id not in known:
+            flags.add("assignment_delivery_outside_case_bundle")
+        if delivery_id:
+            arms_by_delivery.setdefault(delivery_id, set()).add(str(row.get("arm_id", "unknown")))
+    if any(len(arms) > 1 for arms in arms_by_delivery.values()):
+        flags.add("delivery_assigned_to_multiple_arms")
+    return {"status": "invalid" if flags else "audited", "audit_flags": sorted(flags),
+            "delivery_ids": sorted(arms_by_delivery), "reporting_cutoff": str(cutoff),
+            "assignment_count": len(rows)}
+
+
+def delivered_video_windows(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return explicit delivery windows only; never infer them from segment bounds."""
+    supplied = bundle.get("video_windows")
+    if isinstance(supplied, list):
+        return [dict(row) for row in supplied if isinstance(row, dict)]
+    fields = ("window_start_seconds", "window_end_seconds", "window_start_ms", "window_end_ms")
+    return [{"delivery_id": row.get("delivery_id"), **{key: row.get(key) for key in fields}}
+            for row in bundle.get("deliveries", []) if isinstance(row, dict)
+            and any(row.get(key) is not None for key in fields)]
+
+
 def estimate_experiment_feasibility(bundle: dict[str, Any], rollout_plan: dict[str, Any] | None = None) -> dict[str, Any]:
     """Expose estimates only where the request explicitly supplies parameters.
 

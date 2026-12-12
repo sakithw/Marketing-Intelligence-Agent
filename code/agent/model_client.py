@@ -23,8 +23,10 @@ class ModelConfig:
     reasoning_model: str = ""
     timeout_seconds: float = 45
     max_concurrency: int = 3
+    rate_limit_rps: float = 0.0
     max_tokens: int = 1800
     retry_limit: int = 2
+    repair_limit: int = 1
     retry_base_seconds: float = .5
     prices_per_million: Mapping[str, tuple[Decimal, Decimal]] = field(default_factory=dict)
     capabilities: Mapping[str, Mapping[str, bool]] = field(default_factory=dict)
@@ -56,8 +58,10 @@ class ModelConfig:
             reasoning_model=values.get("MARKETING_AGENT_REASONING_MODEL", ""),
             timeout_seconds=_num(values.get("MARKETING_AGENT_TIMEOUT_SECONDS"), 45.0),
             max_concurrency=_int(values.get("MARKETING_AGENT_MAX_CONCURRENCY"), 3),
+            rate_limit_rps=max(0.0, _num(values.get("MARKETING_AGENT_RATE_LIMIT_RPS"), 0.0)),
             max_tokens=_int(values.get("MARKETING_AGENT_MAX_TOKENS"), 1800),
-            retry_limit=max(0, _int(values.get("MARKETING_AGENT_RETRY_LIMIT"), 2)),
+            retry_limit=max(0, _nonnegative_int(values.get("MARKETING_AGENT_RETRY_LIMIT"), 2)),
+            repair_limit=min(1, _nonnegative_int(values.get("MARKETING_AGENT_REPAIR_LIMIT"), 1)),
             retry_base_seconds=_num(values.get("MARKETING_AGENT_RETRY_BASE_SECONDS"), .5),
             prices_per_million=prices,
             capabilities=capabilities if isinstance(capabilities, dict) else {},
@@ -275,6 +279,14 @@ def _int(value, default):
     try:
         parsed = int(value); return parsed if parsed > 0 else default
     except (ValueError, TypeError): return default
+
+
+def _nonnegative_int(value, default):
+    try:
+        parsed = int(value)
+        return parsed if parsed >= 0 else default
+    except (ValueError, TypeError):
+        return default
 
 
 def _num(value, default):

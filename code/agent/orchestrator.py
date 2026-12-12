@@ -50,7 +50,8 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
  if not isinstance(result,dict): trace.record("fallback",reason="no valid final JSON"); return plan
  _attach_inspection_evidence(result,inspected_results)
  errors=validate_enrichment(result)+_grounding(bundle,result,inspected_ads)
- if errors:
+ repair_limit=min(MAX_REPAIRS,max(0,int(getattr(getattr(model_client,"config",None),"repair_limit",MAX_REPAIRS))))
+ if errors and repair_limit:
   trace.record("response_rejected",errors=errors)
   try:
    correction=_prompt("targeted_correction.md","Correct only the listed schema and evidence-ID failures. Return JSON only.")+"\n"+json.dumps(errors)
@@ -72,7 +73,7 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
    else: trace.record("allocation_proposal_rejected",reason="no complete normalized plan from numeric validator")
  trace.record("agent_complete",allocation_count=len(plan.get("allocations_json",[]))); return plan
 def _tools():
- defs=[("get_evidence_section","Fetch an allow-listed case section",{"section":{"type":"string","enum":["request","brief","scopes","ads","deliveries","outcomes","secondary_metrics","ad_limits","ab_tests","video_segments","evidence_refs","data_quality","comparison_results","candidate_metrics"]},},["section"]),("get_candidate_metrics","Fetch deterministic ad/scope metrics and evidence IDs",{"ad_ids":{"type":"array","items":{"type":"string"}},"scope_ids":{"type":"array","items":{"type":"string"}}},[]),("get_creative_variants","Fetch known ad copy, CTA, media path and observations",{"ad_ids":{"type":"array","items":{"type":"string"}}},["ad_ids"]),("inspect_creative_asset","Inspect a catalog-linked local image/video; model cannot supply paths",{"ad_id":{"type":"string"},"asset_index":{"type":"integer","minimum":0},"delivery_id":{"type":"string"}},["ad_id"]),("analyze_comparison","Classify a known completed comparison; arm metrics are included only when a deterministic service supplied them",{"comparison_id":{"type":"string"}},["comparison_id"]),("check_experiment_feasibility","Check an experiment proposal with deterministic backend pricing/timing",{"proposal":{"type":"object"}},["proposal"]),("get_video_segments","Fetch segments for a delivery in this case",{"delivery_id":{"type":"string"}},["delivery_id"]),("get_evidence_records","Fetch known source records",{"source_ids":{"type":"array","items":{"type":"string"}}},["source_ids"])]
+ defs=[("get_evidence_section","Fetch an allow-listed case section",{"section":{"type":"string","enum":["request","brief","scopes","ads","deliveries","outcomes","secondary_metrics","ad_limits","ab_tests","video_segments","evidence_refs","data_quality","comparison_results","candidate_metrics"]},},["section"]),("get_candidate_metrics","Fetch deterministic ad/scope metrics and evidence IDs",{"ad_ids":{"type":"array","items":{"type":"string"}},"scope_ids":{"type":"array","items":{"type":"string"}}},[]),("get_creative_variants","Fetch known ad copy, CTA, media path and observations",{"ad_ids":{"type":"array","items":{"type":"string"}}},["ad_ids"]),("inspect_creative_asset","Inspect a catalog-linked local image/video; model cannot supply paths",{"ad_id":{"type":"string"},"asset_index":{"type":"integer","minimum":0},"delivery_id":{"type":"string"}},["ad_id"]),("check_creative_eligibility","Check whether a client creative can run in a case scope",{"ad_id":{"type":"string"},"scope_id":{"type":"string"}},["ad_id","scope_id"]),("analyze_comparison","Classify a known completed comparison; arm metrics are included only when a deterministic service supplied them",{"comparison_id":{"type":"string"}},["comparison_id"]),("check_experiment_feasibility","Check an experiment proposal with deterministic backend pricing/timing",{"proposal":{"type":"object"}},["proposal"]),("get_video_segments","Fetch segments for a delivery in this case",{"delivery_id":{"type":"string"}},["delivery_id"]),("get_evidence_records","Fetch known source records",{"source_ids":{"type":"array","items":{"type":"string"}}},["source_ids"])]
  return [{"type":"function","function":{"name":n,"description":d,"parameters":{"type":"object","properties":p,"required":req,"additionalProperties":False}}} for n,d,p,req in defs]
 def _tool(b,n,a,client=None,services=None):
  if not isinstance(a,Mapping): return {"error":"arguments must be object"}
@@ -84,6 +85,11 @@ def _tool(b,n,a,client=None,services=None):
  if n=="get_creative_variants":
   ids=set(map(str,a.get("ad_ids",[]))); return {"ads":[x for x in b.get("ads",[]) if str(x.get("ad_id",x.get("ad_variant_id"))) in ids],"observations":[x for x in b.get("creative_observations",[]) if str(x.get("ad_id")) in ids]}
  if n=="inspect_creative_asset": return _inspect_asset(b,a,client)
+ if n=="check_creative_eligibility":
+  service=getattr(services,"creative_eligibility",None) if services is not None else None
+  if not callable(service): return {"status":"unavailable","eligible":None,"note":"No deterministic creative-eligibility service is configured."}
+  try: return service(b,str(a.get("ad_id","")),str(a.get("scope_id","")))
+  except Exception as exc: return {"status":"unavailable","error":type(exc).__name__}
  if n=="analyze_comparison":
   cid=str(a.get("comparison_id","")); return analyze_comparison(b,cid) if any(str(x.get("comparison_id"))==cid for x in b.get("ab_tests",[])) else {"error":"unknown comparison"}
  if n=="check_experiment_feasibility":
@@ -225,7 +231,7 @@ def _validate(b,base,proposal,services=None):
  candidate=copy.deepcopy(dict(base)); candidate["allocations_json"]=proposal
  selected=services
  if _VALIDATOR is not None:
-  selected=BackendServices(candidate_metrics=getattr(services,"candidate_metrics",None),comparison_metrics=getattr(services,"comparison_metrics",None),video_windows=getattr(services,"video_windows",None),experiment_feasibility=getattr(services,"experiment_feasibility",None),plan_validator=_VALIDATOR)
+  selected=BackendServices(candidate_metrics=getattr(services,"candidate_metrics",None),comparison_metrics=getattr(services,"comparison_metrics",None),comparison_validity=getattr(services,"comparison_validity",None),video_windows=getattr(services,"video_windows",None),creative_eligibility=getattr(services,"creative_eligibility",None),experiment_feasibility=getattr(services,"experiment_feasibility",None),plan_validator=_VALIDATOR)
  result=validate_complete_plan(b,candidate,selected)
  return copy.deepcopy(dict(result["normalized_plan"])) if result else None
 def _call(client,messages,**kw): return client.complete(messages,**kw) if hasattr(client,"complete") else client(messages,**kw)

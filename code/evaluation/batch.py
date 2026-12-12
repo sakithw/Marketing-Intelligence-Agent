@@ -46,10 +46,10 @@ def execution_fingerprint(dataset_dir: str | Path, model_config: Any = None, cod
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 h.update(chunk)
     if model_config is not None:
-        safe_config = {key: getattr(model_config, key, None) for key in ("base_url", "text_model", "vision_model", "reasoning_model", "fallback_model", "timeout_seconds", "max_concurrency", "max_tokens", "retry_limit", "prices_per_million", "capabilities", "limit", "interval")}
+        safe_config = {key: getattr(model_config, key, None) for key in ("base_url", "text_model", "vision_model", "reasoning_model", "fallback_model", "timeout_seconds", "max_concurrency", "rate_limit_rps", "max_tokens", "retry_limit", "repair_limit", "max_cost_usd", "prices_per_million", "capabilities", "limit", "interval")}
         if getattr(model_config, "client", None) is not None:
             config = model_config.client.config
-            safe_config.update({key: getattr(config, key, None) for key in ("base_url", "text_model", "vision_model", "reasoning_model", "fallback_model", "timeout_seconds", "max_concurrency", "max_tokens", "retry_limit", "prices_per_million", "capabilities")})
+            safe_config.update({key: getattr(config, key, None) for key in ("base_url", "text_model", "vision_model", "reasoning_model", "fallback_model", "timeout_seconds", "max_concurrency", "rate_limit_rps", "max_tokens", "retry_limit", "repair_limit", "max_cost_usd", "prices_per_million", "capabilities")})
         h.update(json.dumps(safe_config, sort_keys=True, default=str).encode("utf-8"))
     return h.hexdigest()
 
@@ -66,14 +66,15 @@ def run_agent_batch(case_ids: list[str], dataset_dir: str | Path, model_client: 
     completed = {key for key, value in results.items() if key in ordered and value.get("status") == "complete" and isinstance(value.get("plan"), dict)}
     pending = [case_id for case_id in ordered if case_id not in completed]
     futures = {}
+    started_at: dict[Any, float] = {}
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="marketing-agent") as pool:
         for case_id in pending:
-            futures[pool.submit(_run_one, case_id, dataset_dir, model_client)] = (case_id, time.monotonic())
+            futures[pool.submit(_run_one, case_id, dataset_dir, model_client)] = case_id
         while futures:
             done, _ = wait(futures, timeout=min(0.2, case_timeout_seconds), return_when=FIRST_COMPLETED)
             now = time.monotonic()
             for future in list(futures):
-                case_id, submitted = futures[future]
+                case_id = futures[future]
                 if future in done:
                     try:
                         results[case_id] = future.result()
@@ -84,7 +85,7 @@ def run_agent_batch(case_ids: list[str], dataset_dir: str | Path, model_client: 
                         finished_count = sum(value.get("status") == "complete" for value in results.values())
                         progress(finished_count, len(ordered), case_id)
                     _save_checkpoint(checkpoint, digest, results)
-                elif now - submitted >= case_timeout_seconds:
+                elif future.running() and now - started_at.setdefault(future, now) >= case_timeout_seconds:
                     future.cancel()
                     results[case_id] = {"case_id": case_id, "status": "case_timeout", "error": "Per-case timeout elapsed; worker cancellation is best effort."}
                     del futures[future]

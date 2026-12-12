@@ -18,6 +18,7 @@ class BackendServices:
 
     Signatures are ``candidate_metrics(bundle)``,
     ``comparison_metrics(bundle, comparison_id)``, ``video_windows(bundle)``,
+    ``creative_eligibility(bundle, ad_id, scope_id)``,
     ``experiment_feasibility(bundle, proposal)``, and
     ``plan_validator(bundle, complete_candidate_plan)``.
     """
@@ -26,6 +27,7 @@ class BackendServices:
     comparison_metrics: Callable[[Mapping[str, Any], str], Any] | None = None
     comparison_validity: Callable[[Mapping[str, Any], str], Any] | None = None
     video_windows: Callable[[Mapping[str, Any]], Any] | None = None
+    creative_eligibility: Callable[[Mapping[str, Any], str, str], Any] | None = None
     experiment_feasibility: Callable[[Mapping[str, Any], Mapping[str, Any]], Any] | None = None
     plan_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Any] | None = None
 
@@ -105,6 +107,7 @@ def adapt_backend_bundle(bundle: Mapping[str, Any], services: BackendServices | 
         "comparison_metrics": comparison_source,
         "comparison_validity_facts": validity_source,
         "video_windows": window_source,
+        "creative_eligibility": "injected" if services.creative_eligibility else "unavailable",
         "experiment_feasibility": "injected" if services.experiment_feasibility else "unavailable",
         "plan_validator": "injected" if services.plan_validator else _validator_availability(),
     }

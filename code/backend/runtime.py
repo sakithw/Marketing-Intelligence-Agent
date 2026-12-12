@@ -16,8 +16,10 @@ class GuardedModelClient:
     def __init__(self, client: Any, *, max_run_cost_usd: Decimal | str | None = None, requests_per_second: float | None = None):
         self.client = client
         self.config = client.config
-        self.limit = Decimal(str(max_run_cost_usd)) if max_run_cost_usd is not None else None
-        self.interval = 1.0 / float(requests_per_second) if requests_per_second and requests_per_second > 0 else 0.0
+        configured_cost = max_run_cost_usd if max_run_cost_usd is not None else getattr(self.config, "max_cost_usd", None)
+        self.limit = Decimal(str(configured_cost)) if configured_cost is not None else None
+        configured_rps = requests_per_second if requests_per_second is not None else getattr(self.config, "rate_limit_rps", 0.0)
+        self.interval = 1.0 / float(configured_rps) if configured_rps and configured_rps > 0 else 0.0
         self._lock = threading.Lock()
         self._reserved = Decimal("0")
         self._spent = Decimal("0")

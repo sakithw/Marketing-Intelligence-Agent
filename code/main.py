@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import sqlite3
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 from typing import Any
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 from backend.repository import DatasetError, build_case_bundle
 from backend.runtime import GuardedModelClient
@@ -36,6 +40,104 @@ def _read_cases(dataset_dir: Path, samples: bool) -> list[str]:
     if len(cases) != len(set(cases)):
         raise DatasetError(f"Duplicate case_id values in {name}")
     return cases
+
+
+def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_run_cost_usd: str | None = None) -> dict[str, Any]:
+    """Validate live-run settings without making a provider request or printing secrets."""
+    values = os.environ if env is None else env
+    config = config or ModelConfig.from_env(values)
+    errors: list[str] = []
+    warnings: list[str] = []
+    endpoint = urlsplit(config.base_url)
+    if endpoint.scheme not in {"https", "http"} or not endpoint.netloc:
+        errors.append("MARKETING_AGENT_API_BASE_URL must be an absolute HTTP(S) endpoint.")
+    if endpoint.scheme == "http" and endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        errors.append("Non-local runtime API endpoints must use HTTPS.")
+    if not config.model_for("reasoning"):
+        errors.append("Set MARKETING_AGENT_TEXT_MODEL or MARKETING_AGENT_REASONING_MODEL.")
+    if not config.model_for("image"):
+        errors.append("Set MARKETING_AGENT_VISION_MODEL or a text model with verified image capability.")
+    if not config.api_key_env or not str(values.get(config.api_key_env, "")).strip():
+        errors.append(f"Configured API key variable '{config.api_key_env}' is absent; its value was not read into output.")
+    if not math.isfinite(config.timeout_seconds) or config.timeout_seconds <= 0 or config.max_tokens <= 0 or config.max_concurrency <= 0:
+        errors.append("Timeout, token limit, and concurrency must all be positive.")
+    if config.retry_limit < 0 or config.repair_limit not in (0, 1):
+        errors.append("Retry limit must be nonnegative and repair limit must be 0 or 1.")
+    if config.rate_limit_rps < 0:
+        errors.append("Rate limit must be nonnegative.")
+    try:
+        capability_map = json.loads(values.get("MARKETING_AGENT_MODEL_CAPABILITIES", "{}"))
+        if not isinstance(capability_map, dict):
+            raise ValueError
+    except (TypeError, ValueError):
+        capability_map = {}
+        errors.append("MARKETING_AGENT_MODEL_CAPABILITIES must be a JSON object keyed by model name.")
+    reasoning_model = config.model_for("reasoning")
+    vision_model = config.model_for("image")
+    if capability_map:
+        reasoning_caps = capability_map.get(reasoning_model, {})
+        vision_caps = capability_map.get(vision_model, {})
+        if not isinstance(reasoning_caps, dict) or not isinstance(vision_caps, dict):
+            errors.append("Each model entry in MARKETING_AGENT_MODEL_CAPABILITIES must be a JSON object.")
+            reasoning_caps, vision_caps = {}, {}
+        if reasoning_caps.get("tools") is False:
+            errors.append("The selected reasoning model is explicitly marked as not supporting tool calls.")
+        if vision_caps.get("vision") is False:
+            errors.append("The selected vision model is explicitly marked as not supporting image input.")
+    else:
+        warnings.append("Model capabilities have not been declared or benchmark-verified in configuration.")
+    cap_value = max_run_cost_usd if max_run_cost_usd is not None else config.max_cost_usd
+    try:
+        cost_cap = Decimal(str(cap_value)) if cap_value is not None else None
+        if cost_cap is not None and (not cost_cap.is_finite() or cost_cap <= 0):
+            raise InvalidOperation
+    except (InvalidOperation, ValueError, TypeError):
+        cost_cap = None
+        errors.append("Provide a positive, finite USD run cap using --max-run-cost-usd or MARKETING_AGENT_MAX_COST_USD.")
+    if cost_cap is None:
+        errors.append("An explicit maximum run cost is required before any live call.")
+    selected_models = sorted({name for name in (config.text_model, config.vision_model, config.reasoning_model, config.fallback_model, *(config.model_for(task) for task in ("reasoning", "evaluation", "image"))) if name})
+    missing_prices = [name for name in selected_models if name not in config.prices_per_million]
+    if missing_prices:
+        errors.append("MARKETING_AGENT_MODEL_PRICES needs input/output USD-per-million rates for: " + ", ".join(missing_prices))
+    invalid_prices = []
+    for name in selected_models:
+        rates = config.prices_per_million.get(name)
+        try:
+            if rates is None or len(rates) != 2 or any(not rate.is_finite() or rate < 0 for rate in rates):
+                invalid_prices.append(name)
+        except (TypeError, ValueError, AttributeError):
+            invalid_prices.append(name)
+    if invalid_prices:
+        errors.append("Configured model prices must contain finite nonnegative input/output rates for: " + ", ".join(sorted(set(invalid_prices))))
+    price_source = str(values.get("MARKETING_AGENT_MODEL_PRICES_SOURCE", "")).strip()
+    price_date = str(values.get("MARKETING_AGENT_MODEL_PRICES_AS_OF", "")).strip()
+    if not price_source:
+        errors.append("Set MARKETING_AGENT_MODEL_PRICES_SOURCE to the provider pricing source URL or document.")
+    try:
+        date.fromisoformat(price_date)
+    except ValueError:
+        errors.append("Set MARKETING_AGENT_MODEL_PRICES_AS_OF to the pricing date in YYYY-MM-DD format.")
+    return {
+        "valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "api_key_variable": config.api_key_env,
+        "api_key_present": bool(values.get(config.api_key_env)),
+        "endpoint": config.base_url,
+        "models": {"text": config.text_model or None, "reasoning": reasoning_model or None, "vision": vision_model or None, "stronger_reasoning": config.reasoning_model or None, "fallback": config.fallback_model or None},
+        "model_capabilities_declared": bool(capability_map),
+        "max_tokens": config.max_tokens,
+        "max_concurrency": config.max_concurrency,
+        "rate_limit_rps": config.rate_limit_rps,
+        "timeout_seconds": config.timeout_seconds,
+        "retry_limit": config.retry_limit,
+        "repair_limit": config.repair_limit,
+        "max_run_cost_usd": str(cost_cap) if cost_cap is not None else None,
+        "model_prices_source": price_source or None,
+        "model_prices_as_of": price_date or None,
+        "network_calls_made": 0,
+    }
 
 
 def _serialize_plan(plan: dict[str, Any]) -> dict[str, str]:
@@ -160,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--agent-cases", help="Run a comma-separated selection through the configured agent; needs --output.")
     mode.add_argument("--agent-all", action="store_true", help="Run all scored cases through the configured agent; needs --output and runtime credentials.")
     mode.add_argument("--mock-agent-cases", help="Run selected comma-separated cases with mock responses for offline integration checks.")
+    mode.add_argument("--validate-config", action="store_true", help="Check live runtime settings without making a network request.")
     parser.add_argument("--output", help="Output path for baseline CSV; never point at dataset/output.csv.")
     parser.add_argument("--write-baseline", action="store_true", help="Explicitly permit writing the numerical-only baseline CSV.")
     parser.add_argument("--checkpoint", help="Optional JSONL checkpoint path for resumable batch runs.")
@@ -173,6 +276,12 @@ def main(argv: list[str] | None = None) -> int:
     dataset_dir = _dataset_path(args.dataset_dir, repo_root)
 
     try:
+        if args.validate_config:
+            config = ModelConfig.from_env()
+            report = validate_runtime_config(config, max_run_cost_usd=args.max_run_cost_usd)
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0 if report["valid"] else 2
+
         if args.agent_cases or args.agent_all or args.mock_agent_cases:
             if not args.output:
                 parser.error("AI batch execution requires --output with a development output path.")
@@ -188,16 +297,17 @@ def main(argv: list[str] | None = None) -> int:
             if args.mock_agent_cases:
                 client = MockModelClient([response for _ in case_ids for response in (
                     {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock-only development response."},
-                    {"checks": []},
+                    {"verdict": "pass", "checks": []},
                 )])
                 config = None
             else:
                 config = ModelConfig.from_env()
-                if not config.model_for("reasoning"):
-                    raise ValueError("AI batch unavailable: no text/reasoning model is configured in the environment.")
-                if not os.environ.get(config.api_key_env):
-                    raise ValueError("AI batch unavailable: configured API key environment variable is absent; no key value was read or printed.")
-                client = GuardedModelClient(ModelClient(config), max_run_cost_usd=args.max_run_cost_usd, requests_per_second=args.rate_limit_rps)
+                config_check = validate_runtime_config(config, max_run_cost_usd=args.max_run_cost_usd)
+                if not config_check["valid"]:
+                    raise ValueError("AI batch unavailable: runtime configuration check failed: " + "; ".join(config_check["errors"]))
+                effective_cap = args.max_run_cost_usd if args.max_run_cost_usd is not None else config.max_cost_usd
+                effective_rate = args.rate_limit_rps if args.rate_limit_rps is not None else config.rate_limit_rps
+                client = GuardedModelClient(ModelClient(config), max_run_cost_usd=effective_cap, requests_per_second=effective_rate)
             result = run_agent_batch(case_ids, dataset_dir, client, workers=args.workers, case_timeout_seconds=args.case_timeout, checkpoint_path=args.checkpoint, fingerprint=execution_fingerprint(dataset_dir, client))
             if args.report_dir:
                 ordered_results = [result["results"].get(case_id, {"case_id": case_id, "status": "not_run"}) for case_id in case_ids]
@@ -216,10 +326,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.mock_agent_case_id:
                 client = MockModelClient([
                     {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock-only integration response; no live creative or campaign reasoning was performed."},
-                    {"checks": []},
+                    {"verdict": "pass", "checks": []},
                 ])
             else:
-                client = GuardedModelClient(ModelClient(ModelConfig.from_env()), max_run_cost_usd=args.max_run_cost_usd, requests_per_second=args.rate_limit_rps)
+                config = ModelConfig.from_env()
+                config_check = validate_runtime_config(config, max_run_cost_usd=args.max_run_cost_usd)
+                if not config_check["valid"]:
+                    raise ValueError("AI run unavailable: runtime configuration check failed: " + "; ".join(config_check["errors"]))
+                effective_cap = args.max_run_cost_usd if args.max_run_cost_usd is not None else config.max_cost_usd
+                effective_rate = args.rate_limit_rps if args.rate_limit_rps is not None else config.rate_limit_rps
+                client = GuardedModelClient(ModelClient(config), max_run_cost_usd=effective_cap, requests_per_second=effective_rate)
             result = run_agent_case(bundle, client)
             if args.report_dir:
                 write_development_reports(args.report_dir, [result], usage=result.get("usage"), run_kind="mock-agent-case" if args.mock_agent_case_id else "live-agent-case")

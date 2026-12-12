@@ -4,26 +4,30 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 import json
 import unittest
+from unittest.mock import patch
 
 CODE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CODE))
 
-from agent.model_client import MockModelClient
-from agent.orchestrator import enrich_plan, set_allocation_validator
+from agent.model_client import MockModelClient, ModelConfig
+from agent.backend_adapter import adapt_backend_bundle, validate_complete_plan
+from agent.orchestrator import _tool, enrich_plan, set_allocation_validator
 from backend.analysis import calculate_comparison_metrics, estimate_experiment_feasibility
 from backend.repository import build_case_bundle
 from backend.eligibility import evaluate_creative_eligibility
 from backend.runtime import GuardedModelClient
 from agent.model_client import ModelAPIError, ModelResponse
 from contracts.output import OUTPUT_COLUMNS
+from contracts.mcp_overview_export import MCP_OVERVIEW_COLUMNS, adapt_row_for_mcp_overview
 from evaluation.numerical import normalize_plan, validate_plan
-from evaluation.pipeline import run_agent_case
+from evaluation.pipeline import build_backend_services, run_agent_case
 from evaluation.reporting import write_development_reports
 from evaluation.batch import run_agent_batch, _save_checkpoint, execution_fingerprint
-from main import _serialize_plan
+from main import _serialize_plan, validate_runtime_config
 from evaluation.reasoning import evaluate_reasoning
 from optimization.optimizer import plan_budget
 from tests.backend.fixtures import make_bundle
@@ -120,6 +124,28 @@ class CrossSubsystemTests(unittest.TestCase):
         blocked = evaluate_creative_eligibility(bundle, "peer_1", "scope_1")
         self.assertFalse(blocked["eligible"])
 
+    def test_backend_services_are_wired_to_actual_case_bundle(self):
+        dataset = Path(__file__).resolve().parents[3] / "dataset"
+        bundle = build_case_bundle("case_01", dataset)
+        services = build_backend_services()
+        adapted = adapt_backend_bundle(bundle, services)
+        self.assertTrue(adapted["candidate_metrics"])
+        self.assertEqual(adapted["backend_capabilities"]["candidate_metrics"], "injected_backend_service")
+        self.assertIn("comparison_validity_facts", adapted["backend_capabilities"])
+        self.assertEqual(adapted["video_windows"], bundle["video_windows"])
+        comparison_id = bundle["ab_tests"][0]["comparison_id"]
+        self.assertIn(str(comparison_id), adapted["comparison_validity"])
+        plan = plan_budget(bundle)
+        checked = validate_complete_plan(bundle, plan, services)
+        self.assertEqual(tuple(checked["normalized_plan"]), OUTPUT_COLUMNS)
+        ad = next(x for x in bundle["ads"] if x.get("ad_source") == "campaign")
+        scope = next(x for x in bundle["scopes"] if x.get("evidence_role") == "case_scope")
+        eligibility = _tool(adapted, "check_creative_eligibility", {"ad_id": ad["ad_id"], "scope_id": scope["scope_id"]}, services=services)
+        self.assertNotEqual(eligibility["status"], "unavailable")
+        feasibility = _tool(adapted, "check_experiment_feasibility", {"proposal": {}}, services=services)
+        self.assertEqual(feasibility["status"], "evaluated")
+        self.assertIn("available_for_test_usd", feasibility["backend_result"])
+
     def test_combined_mechanical_and_reasoning_evaluators(self):
         bundle = make_bundle()
         plan = plan_budget(bundle)
@@ -130,7 +156,7 @@ class CrossSubsystemTests(unittest.TestCase):
         bundle = make_bundle()
         mock = MockModelClient([
             {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock evidence-grounded rationale."},
-            {"checks": []},
+            {"verdict": "pass", "checks": []},
         ])
         result = run_agent_case(bundle, mock)
         self.assertEqual(result["status"], "complete", result)
@@ -149,7 +175,7 @@ class CrossSubsystemTests(unittest.TestCase):
             checkpoint = Path(temporary) / "checkpoint.json"
             responses = [response for _ in range(2) for response in (
                 {"creative_recommendations_json": [], "comparisons_json": [], "evidence_refs_json": [], "rationale": "Mock batch."},
-                {"checks": []},
+                {"verdict": "pass", "checks": []},
             )]
             client = MockModelClient(responses)
             first = run_agent_batch(["case_01"], dataset, client, workers=1, checkpoint_path=checkpoint, fingerprint="fixed-test-fingerprint")
@@ -160,6 +186,17 @@ class CrossSubsystemTests(unittest.TestCase):
             self.assertEqual(len(client.calls), 2)
             with self.assertRaises(ValueError):
                 run_agent_batch(["case_01"], dataset, client, checkpoint_path=checkpoint, fingerprint="stale-fingerprint")
+
+    def test_queued_batch_case_timeout_starts_when_worker_begins(self):
+        def slow_case(case_id, dataset_dir, model_client):
+            time.sleep(0.12)
+            return {"case_id": case_id, "status": "complete", "plan": {"case_id": case_id}}
+
+        with patch("evaluation.batch._run_one", side_effect=slow_case):
+            result = run_agent_batch(["first", "second"], ".", None, workers=1,
+                                     case_timeout_seconds=0.18, fingerprint="timeout-test")
+        self.assertTrue(result["complete"], result["results"])
+        self.assertEqual(result["completed_count"], 2)
 
     def test_concurrent_checkpoint_replacements_remain_parseable(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -190,6 +227,15 @@ class CrossSubsystemTests(unittest.TestCase):
         import json
         self.assertIsInstance(json.loads(row["allocations_json"]), list)
 
+    def test_conflicting_overview_export_adapter_is_isolated_and_value_preserving(self):
+        row = _serialize_plan(plan_budget(make_bundle()))
+        adapted = adapt_row_for_mcp_overview(row)
+        self.assertEqual(tuple(adapted), MCP_OVERVIEW_COLUMNS)
+        self.assertEqual(adapted["allocation_plan_json"], row["allocations_json"])
+        self.assertEqual(adapted["metrics_json"], row["decision_metrics_json"])
+        with self.assertRaises(ValueError):
+            adapt_row_for_mcp_overview({"case_id": row["case_id"]})
+
     def test_cost_cap_requires_prices_and_stops_before_network(self):
         class Config:
             max_tokens = 100
@@ -216,6 +262,35 @@ class CrossSubsystemTests(unittest.TestCase):
         guarded = GuardedModelClient(Client(), max_run_cost_usd="1.00")
         guarded.complete([{"role": "user", "content": "x"}], task="text")
         self.assertEqual(guarded.usage_report()["run_cost_guard"]["estimated_spend_usd"], "0.00001")
+
+    def test_runtime_configuration_validation_checks_caps_without_leaking_key(self):
+        env = {
+            "MARKETING_AGENT_API_BASE_URL": "https://gateway.example/v1",
+            "MARKETING_AGENT_API_KEY_ENV": "ROUND04_SECRET",
+            "ROUND04_SECRET": "test-secret-must-not-appear",
+            "MARKETING_AGENT_TEXT_MODEL": "text-model",
+            "MARKETING_AGENT_VISION_MODEL": "vision-model",
+            "MARKETING_AGENT_REASONING_MODEL": "reasoning-model",
+            "MARKETING_AGENT_MODEL_CAPABILITIES": json.dumps({"reasoning-model": {"tools": True}, "vision-model": {"vision": True}}),
+            "MARKETING_AGENT_MODEL_PRICES": json.dumps({"text-model": [1, 2], "reasoning-model": [1, 2], "vision-model": [1, 2]}),
+            "MARKETING_AGENT_MODEL_PRICES_SOURCE": "https://provider.example/pricing",
+            "MARKETING_AGENT_MODEL_PRICES_AS_OF": "2026-12-12",
+            "MARKETING_AGENT_MAX_COST_USD": "2.50",
+            "MARKETING_AGENT_MAX_CONCURRENCY": "2",
+            "MARKETING_AGENT_RATE_LIMIT_RPS": "1.5",
+            "MARKETING_AGENT_REPAIR_LIMIT": "0",
+        }
+        config = ModelConfig.from_env(env)
+        checked = validate_runtime_config(config, env=env)
+        self.assertTrue(checked["valid"], checked["errors"])
+        self.assertEqual(checked["repair_limit"], 0)
+        self.assertEqual(checked["rate_limit_rps"], 1.5)
+        self.assertEqual(checked["network_calls_made"], 0)
+        self.assertNotIn("test-secret-must-not-appear", json.dumps(checked))
+        uncapped_env = {k: v for k, v in env.items() if k != "MARKETING_AGENT_MAX_COST_USD"}
+        missing_cap = validate_runtime_config(ModelConfig.from_env(uncapped_env), env=uncapped_env)
+        self.assertFalse(missing_cap["valid"])
+        self.assertTrue(any("maximum run cost" in x for x in missing_cap["errors"]))
 
     def test_mock_development_reports_do_not_invent_usage(self):
         result = {"case_id": "case_mock", "status": "complete", "model_calls": 2, "evaluation": {"verdict": "needs_review", "model_review_available": False, "checks": []}}

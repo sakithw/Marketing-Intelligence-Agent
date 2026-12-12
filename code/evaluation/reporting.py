@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from typing import Any
 from pathlib import Path
 
@@ -79,6 +81,102 @@ def write_development_reports(directory: str | Path, results: list[dict[str, Any
     ]
     usage_path.write_text("\n".join(usage_lines) + "\n", encoding="utf-8", newline="\n")
     return evaluation_path, usage_path
+
+
+def write_final_reports(
+    directory: str | Path,
+    results: list[dict[str, Any]],
+    *,
+    expected_case_ids: list[str],
+    usage: dict[str, Any],
+    provider: str,
+    pricing_source: str,
+    pricing_as_of: str,
+    run_kind: str,
+) -> tuple[Path, Path]:
+    """Write 500-case evaluator and usage reports from one completed live run."""
+    ordered = [str(case_id) for case_id in expected_case_ids]
+    observed = [str(row.get("case_id", "")) for row in results]
+    if run_kind != "live-final":
+        raise ValueError("Final reports are only permitted for a live final run.")
+    if len(ordered) != 500 or len(ordered) != len(set(ordered)) or observed != ordered:
+        raise ValueError("Final reporting requires exactly one ordered result for each of the 500 scored cases.")
+    incomplete = [row.get("case_id") for row in results if row.get("status") != "complete" or not isinstance(row.get("evaluation"), dict)]
+    if incomplete:
+        raise ValueError("Final reporting cannot include incomplete or mock results.")
+    if not provider or not pricing_source or not pricing_as_of:
+        raise ValueError("Provider and dated pricing provenance are required for final usage reporting.")
+
+    counts = {key: 0 for key in ("pass", "needs_review", "fail")}
+    lines = ["# Final evaluation report", "", "One evaluator verdict per scored request, generated from this run.", ""]
+    for row in results:
+        evaluation = row["evaluation"]
+        verdict = evaluation.get("verdict", "fail")
+        if verdict not in counts:
+            verdict = "fail"
+        counts[verdict] += 1
+        lines.extend([f"## {row['case_id']}: {verdict}", ""])
+        lines.append(f"- Execution status: {row.get('status')}")
+        lines.append(f"- Numerical verdict: {row.get('numerical', {}).get('verdict', 'unavailable')}")
+        reasoning = row.get("reasoning", {})
+        lines.append(f"- Reasoning verdict: {reasoning.get('verdict', 'unavailable')}")
+        for check in evaluation.get("checks", []):
+            lines.append(f"- {check.get('name', 'check')}: {check.get('status', 'unavailable')} — {check.get('detail', '')}")
+        plan = row.get("plan") or {}
+        refs = plan.get("evidence_refs_json", [])
+        lines.append(f"- Evidence references: {json.dumps(refs, ensure_ascii=False, separators=(',', ':'))}")
+        lines.append(f"- Rationale: {plan.get('rationale', '')}")
+        lines.append("")
+    lines[3:3] = [f"Verdicts: pass={counts['pass']}, needs_review={counts['needs_review']}, fail={counts['fail']}", ""]
+
+    records = usage.get("records", [])
+    latencies = [int(item["latency_ms"]) for item in records if isinstance(item, dict) and item.get("latency_ms") is not None]
+    by_model = usage.get("by_model", {})
+    usage_lines = [
+        "# Final model usage report", "",
+        f"- Provider: {provider}",
+        f"- Models: {', '.join(sorted(by_model)) if by_model else 'unknown'}",
+        f"- Provider calls: {usage.get('calls', 'unknown')} ({usage.get('successful_calls', 'unknown')} successful; {usage.get('failed_calls', 'unknown')} failed)",
+        f"- Requests: {usage.get('requests', 500)}",
+        f"- Input tokens: {usage.get('input_tokens') if usage.get('input_tokens') is not None else 'unavailable from provider'}",
+        f"- Output tokens: {usage.get('output_tokens') if usage.get('output_tokens') is not None else 'unavailable from provider'}",
+        f"- Total tokens: {usage.get('total_tokens') if usage.get('total_tokens') is not None else 'unavailable from provider'}",
+        f"- Average input tokens per request: {usage.get('average_input_tokens_per_request') if usage.get('average_input_tokens_per_request') is not None else 'unavailable'}",
+        f"- Average output tokens per request: {usage.get('average_output_tokens_per_request') if usage.get('average_output_tokens_per_request') is not None else 'unavailable'}",
+        f"- Estimated cost USD: {usage.get('estimated_cost_usd') if usage.get('estimated_cost_usd') is not None else 'unavailable'}",
+        f"- Estimated cost per request USD: {usage.get('estimated_cost_per_request_usd') if usage.get('estimated_cost_per_request_usd') is not None else 'unavailable'}",
+        f"- Retry attempts: {usage.get('retry_attempts', 'unknown')}",
+        f"- Latency: {sum(latencies) / len(latencies):.1f} ms mean across {len(latencies)} calls" if latencies else "- Latency: unavailable",
+        f"- Pricing source: {pricing_source}",
+        f"- Pricing as of: {pricing_as_of}",
+        "",
+        "## Per-model totals", "",
+    ]
+    for name, item in sorted(by_model.items()):
+        usage_lines.append(f"- {name}: calls={item.get('calls', 'unknown')}, failed={item.get('failed_calls', 'unknown')}, retries={item.get('retry_attempts', 'unknown')}, input_tokens={item.get('input_tokens') if item.get('input_tokens') is not None else 'unavailable'}, output_tokens={item.get('output_tokens') if item.get('output_tokens') is not None else 'unavailable'}, estimated_cost_usd={item.get('estimated_cost_usd') if item.get('estimated_cost_usd') is not None else 'unavailable'}")
+
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    evaluation_path, usage_path = root / "evaluation.md", root / "usage_report.md"
+    _atomic_write_text(evaluation_path, "\n".join(lines) + "\n")
+    _atomic_write_text(usage_path, "\n".join(usage_lines) + "\n")
+    return evaluation_path, usage_path
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def _check(name, passed, detail, details=None):
