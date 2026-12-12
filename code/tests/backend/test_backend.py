@@ -145,6 +145,14 @@ class NumericalBackendTests(unittest.TestCase):
         self.assertTrue(all(row.get("delivery_date", "") <= bundle["as_of"] for row in bundle["deliveries"] if row.get("evidence_role") == "case_scope"))
         self.assertEqual(validate_plan(bundle, plan_budget(bundle))["case_id"], "case_36")
 
+    def test_campaign_brief_joins_by_explicit_id_when_brand_punctuation_differs(self):
+        dataset = Path(__file__).resolve().parents[3] / "dataset"
+        bundle = build_case_bundle("case_44", dataset)
+        self.assertEqual(bundle["brief"]["campaign_id"], "campaign_11")
+        self.assertEqual(bundle["brief"]["path"], "campaign_briefs/barnes-and-noble.md")
+        self.assertIn("Sell Calico Critters", bundle["brief"]["text"])
+        self.assertFalse(any(row.get("code") == "brief_mapping" for row in bundle["data_quality"]["warnings"]))
+
     def test_greedy_linear_allocation_matches_adversarial_optimum(self):
         bundle = make_bundle(objective="max_confirmed_outcomes")
         bundle["request"]["budget_usd"] = "40"

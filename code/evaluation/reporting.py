@@ -29,7 +29,7 @@ def evaluate_case(bundle: dict[str, Any], plan: dict[str, Any], model_client: An
         _check("eligibility_and_capacity", "fail" if any(row.get("eligible") is False for row in creative) or any(("eligible" in e.lower() or "capacity" in e.lower() or "limit" in e.lower()) for e in numerical_errors) else "pass" if eligibility_ok else "needs_review", "Client campaign, eligible scope, spend and capacity constraints are checked.", details=creative),
         _check("secondary_constraint", not any("secondary" in e.lower() for e in numerical_errors), "Secondary metric compliance is independently checked."),
         _check("creative_evidence_quality", _reasoning_ok(reasoning_checks, "creative_ad_ids_grounded"), "Creative recommendations must cite known creatives; semantic review is required for claims."),
-        _check("comparison_and_causal_validity", _reasoning_ok(reasoning_checks, "comparison_reference_grounded"), "Completed comparisons must exist and causal claims require audit support."),
+        _check("comparison_and_causal_validity", _comparison_status(reasoning_checks), "Completed comparisons must exist and causal claims require audit support."),
         _check("experiment_feasibility", _has_feasibility(bundle), "Experiment cost and timing use only explicit inputs; unknowns remain unknown."),
         _check("rationale_consistency", _reasoning_ok(reasoning_checks, "objective_alignment"), "Rationale and decision metrics are checked against the request objective."),
         _check("output_schema", _reasoning_ok(reasoning_checks, "required_output_fields") and all(_named(numeric, key + "_shape") for key in ("allocations_json", "decision_metrics_json", "creative_recommendations_json", "comparisons_json", "evidence_refs_json")), "Output fields and JSON array shapes follow the local published contract."),
@@ -190,6 +190,22 @@ def _named(result, name):
 
 def _reasoning_ok(checks, name):
     return any(row.get("name") == name and row.get("status") == "pass" for row in checks)
+
+
+def _comparison_status(checks):
+    required = {
+        "comparison_validity_matches_backend",
+        "comparison_ids_grounded",
+        "comparison_evidence_grounded",
+        "causal_claim_requires_isolated_test",
+    }
+    by_name = {row.get("name"): row.get("status") for row in checks if isinstance(row, dict)}
+    statuses = [by_name.get(name) for name in required]
+    if all(status == "pass" for status in statuses):
+        return "pass"
+    if any(status in {"fail", "unsupported"} for status in statuses):
+        return "fail"
+    return "needs_review"
 
 
 def _has_feasibility(bundle):

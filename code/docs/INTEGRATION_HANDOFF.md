@@ -1,4 +1,46 @@
-# Round 03 system integration handoff
+# Round 05 production integration handoff
+
+## Current status (2026-12-13)
+
+- CODEX B Round 04 commits `db07ae488236549bfe23f8676e7c7799ee05a278` and
+  `d5006574e287acd003c6320f1aa412610e00273f` were checked against the R04
+  ready marker, reviewed, and imported locally as `211e90a` and `020cd74`.
+  Two overlapping edits were resolved while retaining A's creative
+  eligibility service and B's explicit feasibility data. B Round 05 commits
+  `8e0393ec330deb5bb849e8cc45396d2b93aef916` and
+  `e692712b412a59a9287b441aeeacd2400b1244ec` were verified against the R05
+  marker and imported locally as `dd63841` and `5fac2a8`. The conflicts were
+  resolved by keeping A's validated repair controls and adding B's rollout
+  baseline to deterministic feasibility checks.
+- Verified fixes in this round: campaign briefs resolve by their explicit
+  campaign ID (0 `brief_mapping` errors in 500 scored requests), and the
+  combined evaluator consumes the comparison check names emitted by R04.
+- Regression results after R05: 98 tests pass in `.venv` with optional Pillow and the
+  available FFmpeg binary; 37/37 sample allocations and 270/270 sample metric
+  rows match; 500/500 numerical smoke cases pass.
+- A full offline mock batch after R05 processed 500 scored cases and emitted
+  500 local traces. Pipeline results were 302 `complete` and 198
+  `validation_failed` with reasoning `needs_review`; its development report has
+  493 `needs_review` verdicts and 7 passes. The canned mock does not reliably satisfy the
+  independent-review schema, and creative eligibility can remain uncertain
+  when language or media labels are absent. Safeguards were retained. The mock
+  made 0 provider calls (3,479 mock calls; token counts unavailable), and no
+  prediction CSV was produced because not every case passed. These results are
+  not a live model run or valid submission output.
+- Runtime provider settings and authorized spend cap are absent. The final
+  live 500-case run, root `output.csv`, final submission reports, and archives
+  remain ungenerated. Current free C: space is 14,837,772,288 bytes.
+- The explicit starter schema agrees across the checked-out templates and JSON
+  guide; the earlier MCP overview tuple still conflicts. No local live
+  evaluator validator is available. See
+  `OUTPUT_SCHEMA_CLARIFICATION.md`; actual evaluator acceptance is unverified.
+- GitHub private visibility could not be verified with available credentials
+  and network access, so no push was made. The active Codex trace cannot yet be
+  exported as a finished session, and the examined B candidate trace was not
+  attributable to B's workspace.
+
+The sections below retain the architecture and contract notes from Round 03;
+the historical environment and regression status has been replaced above.
 
 ## Integrated call path
 
@@ -72,17 +114,15 @@ token or price data.
 
 Per-case agent traces default to the OS temporary directory, can be directed using `MARKETING_AGENT_TRACE_DIR`, and are not checked into Git. Export the completed Codex session and other relevant harness sessions according to `agent_trace_instructions.md` only after finishing work intended for submission.
 
-## Environment limits
+## Environment limits (historical Round 03 notes)
 
 - Python 3.14.3 is active; no third-party dependency is required for backend, SQLite, optimizer, model HTTP, evaluator, or batch checkpoint support. An isolated `.venv` has Pillow 13.0.0 via `requirements-media.txt`; the actual resize path passes there. The base interpreter remains dependency-free.
 - CODEX B's verified Round 03 media check decoded/encoded 60/60 JPEG assets and resized 5 at 640 px; its Windows GDI+ fallback worked. It parsed metadata for 28/28 MP4 files, but decoded zero frames. No audio analysis was verified.
-- ffmpeg and ffprobe are absent. Local video frame extraction reports explicit unavailability; timestamped video metadata already supplied in the dataset remains available.
+- A temporary FFmpeg 4.2.2 binary was available for this round's media tests; it decoded the selected frames. The binary is not bundled or treated as a production dependency. Use a maintained, trusted FFmpeg build for production media analysis.
 - No dataset file was edited. Language fields are preserved as supplied; missing creative-language labels are review findings, not detected languages.
 - Runtime retries are handled by CODEX B's client. The runner supports configured worker concurrency and per-case timeout reporting, but Python cannot forcibly stop a timed-out thread; clients' HTTP timeout is the effective request-level boundary.
-- The CODEX B Round 03 benchmark was mock-only. There are no authorized runtime credentials, no provider comparison, and no live model-quality result from this checkout.
-- CODEX B's Round 03 commits `5f52ed0` and `2fb3f3c` were imported locally after marker ancestry/path checks. Round 04 handoff remains pending; wait for it before any final scored live execution.
-- Post-import regression currently has three failures; updated service wiring, mock reviewer fixtures, and the outdated arm-metric expectation are being corrected and must pass before any push.
-- This round does not run the complete live 500-case agent or generate final submission artifacts. No runtime model is configured and the official schema conflict remains unresolved.
+- No provider benchmark or live model-quality result exists. No runtime model is configured.
+- Round 03 and Round 04 integrations are present locally. Current verified regression results and outstanding Round 05 gates are listed above.
 
 ## Regression and integration tests
 
@@ -97,7 +137,6 @@ python -B code\main.py --mock-agent-case-id case_01
 
 The suite includes backend arithmetic/cutoff cases, integration of both public subsystems, normalizer acceptance/rejection, arm-metric derivation, experiment input uncertainty, malformed model response handling, batch resume/fingerprint behavior, concurrent atomic checkpoint integrity, cost guard behavior, and serialization shape. Sample outputs are read only by the explicit development regression path, never by production planning.
 
-The CODEX B Round 03 handoff has been imported. Wait for
-`C:\Project\Other\Marketing-Agent-B-R04.ready.json` before final live execution.
-The Round 03 guarded import script remains as the audit record and is not a
-Round 04 importer.
+The Round 04 and Round 05 handoffs have been imported. Re-check ready markers,
+ancestry, clean-main state, and exact-path scope for any later handoff; rerun
+all regressions after each integration.

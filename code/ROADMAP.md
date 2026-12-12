@@ -5,7 +5,7 @@ requirements in `AGENTS.md`, `problem_statement.md`, and `SUBMISSION.md` take
 priority over implementation preferences. Participant-facing files under
 `dataset/` are inputs and must remain unchanged.
 
-## Round 04 production integration status (2026-12-12)
+## Round 05 final integration status (2026-12-13)
 
 - Phases 01-04 have verified implementation. Phase 05 has a deterministic
   greedy baseline, supported constraints and sample regression, but not a
@@ -18,22 +18,42 @@ priority over implementation preferences. Participant-facing files under
   and incomplete explicit test costs/timing remain review states.
 - Phase 10 remains green at 37/37 reference allocations and 270/270 comparable
   metric rows. The numerical smoke baseline remains 500/500.
-- Phase 11 has resumable, fingerprinted development batch support, but no final
-  500-case AI run, `output.csv`, submission reports, or upload was performed.
-- CODEX B Round 03 commits 5f52ed0 and 2fb3f3c are imported locally. The Round 04
-  handoff marker has not yet arrived; no final scored run should use this
-  intelligence snapshot while verified improvements are pending.
-- The authenticated live MCP challenge identity is verified, but its overview
-  output tuple conflicts with the checked-out and current upstream starter
-  schema. An isolated export mapping exists; no final CSV is valid until the
-  challenge owner or authoritative validator confirms the tuple.
-- Runtime configuration validation and service wiring are being integrated.
-  No authorized API/model/cost configuration is present, and C: currently has
-  no reported free space, so post-import verification and the offline 500-case
-  rehearsal are pending. No final artifacts have been generated.
-- Phase 12 remains open. Private repository visibility must be verified through
-  an authenticated GitHub API before push. Final Codex trace exports and real
-  provider benchmarks remain unavailable.
+- CODEX B Round 04 commits db07ae4 and d500657 were verified against the ready
+  marker and imported locally as 211e90a and 020cd74. CODEX B Round 05 commits
+  8e0393e and e692712 were checked against the R05 marker and imported locally
+  as dd63841 and 5fac2a8. Overlaps were resolved while preserving A's
+  eligibility/repair behavior and B's rollout-feasibility handoff.
+- The brief resolver now joins briefs by their explicit campaign ID. This
+  removes all 20 prior `brief_mapping` errors without modifying input data. The
+  combined evaluator now uses the Round 04 comparison check names.
+- Latest regressions pass: 98 tests in the project virtual environment with
+  optional Pillow and configured FFmpeg; 37/37 worked
+  allocations, 270/270 comparable metric rows, and 500/500 numerical smoke
+  cases. The post-R05 offline batch processed 500 cases and wrote 500 traces;
+  302 passed both pipeline gates and 198 were rejected with `needs_review`.
+  The independent mock reviewer did not consistently return its required
+  verdict schema, and eligibility review remains unresolved where source
+  language/media labels are absent. The batch made 0 provider calls (3,479
+  mock calls; token use unavailable); the evaluation report has 493
+  `needs_review` verdicts and 7 passes. It wrote no prediction CSV because the
+  batch was incomplete, and is not campaign analysis.
+- The earlier 20 `brief_mapping` errors are fixed by joining briefs on their
+  explicit campaign IDs; all 500 requests now resolve briefs without that
+  error. The comparison evaluator also uses the current Round 04 check names.
+- Current `System.IO.DriveInfo` reading reports 14,837,772,288 bytes free on
+  C:. Project data and temporary files are on C:.
+- The explicit template, JSON guide, and live upload instructions point to
+  the starter header. An earlier generic overview listed aliases; no read-only
+  local evaluator-schema validator is available. See
+  `docs/OUTPUT_SCHEMA_CLARIFICATION.md`; shape checks alone do not prove
+  evaluator acceptance.
+- No authorized endpoint, API key, model, prices, or spend cap is configured.
+  No live pilot or final 500-case run was made. Root `output.csv`, final
+  evaluation/usage reports, and submission archives were not generated.
+- GitHub visibility could not be verified because Credential Manager had no
+  noninteractive credential and outbound access was blocked. No push was made.
+  Final trace export remains incomplete while this session is active; the
+  R04 candidate trace examined was not attributable to a B-workspace session.
 
 Reproduce combined offline checks with `python -B code\tests\run_all.py`,
 `python -B code\main.py --samples`, and `python -B code\main.py --check-all`.

@@ -162,6 +162,8 @@ class CrossSubsystemTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete", result)
         self.assertEqual(result["model_calls"], 2)
         self.assertEqual(tuple(result["plan"]), OUTPUT_COLUMNS)
+        combined = next(row for row in result["evaluation"]["checks"] if row["name"] == "comparison_and_causal_validity")
+        self.assertEqual(combined["status"], "pass", combined)
 
     def test_end_to_end_mock_malformed_response_is_never_success(self):
         bundle = make_bundle()

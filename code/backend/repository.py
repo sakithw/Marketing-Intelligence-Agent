@@ -71,7 +71,13 @@ class _Dataset:
             finally:
                 connection.close()
 
-        self.brief_paths = {p.stem: p for p in (self.root / "campaign_briefs").glob("*.md")}
+        self.brief_paths = {p.stem: p for p in sorted((self.root / "campaign_briefs").glob("*.md"))}
+        self.brief_paths_by_campaign: dict[str, list[Path]] = defaultdict(list)
+        for path in self.brief_paths.values():
+            text = path.read_text(encoding="utf-8")
+            campaign_ids = set(re.findall(r"(?im)^\s*-\s*\*\*Campaign ID\*\*\s*`([^`]+)`", text))
+            for brief_campaign_id in campaign_ids:
+                self.brief_paths_by_campaign[brief_campaign_id].append(path)
 
 
 @lru_cache(maxsize=4)
@@ -138,11 +144,14 @@ def _latest_flags(
 def _resolve_brief(dataset: _Dataset, campaign_id: str, campaign_ads: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, str]]]:
     warnings: list[dict[str, str]] = []
     brands = sorted({str(ad.get("brand") or "") for ad in campaign_ads if ad.get("ad_source") == "campaign" and ad.get("brand")})
-    candidates: list[Path] = []
-    for brand in brands:
-        key = _slug_key(brand)
-        candidates.extend(path for stem, path in dataset.brief_paths.items() if _slug_key(stem) == key)
-    candidates = list(dict.fromkeys(candidates))
+    # The explicit campaign ID inside each brief is the authoritative join.
+    # Brand-slug matching remains a fallback for older brief formats.
+    candidates = list(dataset.brief_paths_by_campaign.get(str(campaign_id), []))
+    if not candidates:
+        for brand in brands:
+            key = _slug_key(brand)
+            candidates.extend(path for stem, path in dataset.brief_paths.items() if _slug_key(stem) == key)
+        candidates = list(dict.fromkeys(candidates))
     if len(candidates) != 1:
         warnings.append({"code": "brief_mapping", "severity": "error", "message": f"Expected one brief for {campaign_id}; found {len(candidates)}."})
         return {"campaign_id": campaign_id, "brand": brands, "path": None, "text": None}, warnings
