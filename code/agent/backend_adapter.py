@@ -17,9 +17,10 @@ class BackendServices:
     """Optional pure services supplied by the deterministic application layer.
 
     Signatures are ``candidate_metrics(bundle)``,
-    ``comparison_metrics(bundle, comparison_id)``, ``video_windows(bundle)``,
+    ``comparison_metrics(bundle, comparison_id)``,
+    ``comparison_validity(bundle, comparison_id)``, ``video_windows(bundle)``,
     ``creative_eligibility(bundle, ad_id, scope_id)``,
-    ``experiment_feasibility(bundle, proposal)``, and
+    ``experiment_feasibility(bundle, proposal_with_rollout_plan)``, and
     ``plan_validator(bundle, complete_candidate_plan)``.
     """
 
@@ -117,7 +118,7 @@ def adapt_backend_bundle(bundle: Mapping[str, Any], services: BackendServices | 
         "comparison_metrics": comparison_source,
         "comparison_validity_facts": validity_source,
         "video_windows": window_source,
-        "creative_eligibility": "injected" if services.creative_eligibility else "unavailable",
+        "creative_eligibility": "injected" if services.creative_eligibility else _eligibility_availability(),
         "experiment_feasibility": "injected" if services.experiment_feasibility else feasibility_source,
         "plan_validator": "injected" if services.plan_validator else _validator_availability(),
     }
@@ -235,5 +236,13 @@ def _validator_availability() -> str:
     try:
         getattr(importlib.import_module("evaluation.numerical"), "validate_plan")
         return "pinned_backend.evaluation.numerical.validate_plan"
+    except (ImportError, AttributeError):
+        return "unavailable"
+
+
+def _eligibility_availability() -> str:
+    try:
+        getattr(importlib.import_module("backend.eligibility"), "evaluate_creative_eligibility")
+        return "pinned_backend.backend.eligibility.evaluate_creative_eligibility"
     except (ImportError, AttributeError):
         return "unavailable"

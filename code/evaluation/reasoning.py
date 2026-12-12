@@ -175,6 +175,8 @@ def evaluate_reasoning(bundle: Mapping[str, Any], plan: Mapping[str, Any], model
         "Causal creative claims require a valid isolated one-element randomized comparison.")
     comparison_ref_errors = [i for i, row in enumerate(comparison_rows) if isinstance(row, Mapping)
                              and row.get("status") == "analyzed" and row.get("comparison_id") is not None and str(row["comparison_id"]) not in known_comps]
+    add("comparison_reference_grounded", not comparison_ref_errors,
+        "Completed comparison IDs must exist in the case evidence; proposed future tests use null IDs.")
     add("comparison_ids_grounded", not comparison_ref_errors, "Completed comparison IDs must exist; future experiments use null IDs.")
     comparison_evidence_errors = [i for i, row in enumerate(comparison_rows) if isinstance(row, Mapping)
                                   and (row.get("status") == "analyzed" and not row.get("evidence_refs")

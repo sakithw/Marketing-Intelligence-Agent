@@ -60,12 +60,14 @@ class BackendAdapterTests(unittest.TestCase):
             comparison_metrics=lambda bundle, comparison_id: {"arm_1": {"primary": {"status": "confirmed"}, "secondary": {"status": "confirmed"}}},
             comparison_validity=lambda bundle, comparison_id: {"audit_flags": []},
             video_windows=lambda bundle: {"delivery_1": {"start_ms": 1000, "end_ms": 5000}},
+            creative_eligibility=lambda bundle, ad_id, scope_id: {"eligible": True},
         )
         adapted = adapt_backend_bundle(source, services)
         self.assertEqual(adapted["candidate_evidence_by_pair"][("ad_1", "scope_1")], ["out_1", "sec_1"])
         self.assertEqual(adapted["comparison_results"]["cmp_1"]["arm_1"]["primary"]["status"], "confirmed")
         self.assertEqual(adapted["comparison_validity"]["cmp_1"], {"audit_flags": []})
         self.assertEqual(adapted["video_windows"][0], {"delivery_id": "delivery_1", "start_ms": 1000, "end_ms": 5000})
+        self.assertEqual(adapted["backend_capabilities"]["creative_eligibility"], "injected")
         self.assertEqual(source.get("video_windows"), None)
 
     def test_incomplete_or_boolean_validator_is_rejected(self):
@@ -78,6 +80,24 @@ class BackendAdapterTests(unittest.TestCase):
         result = _tool(adapt_backend_bundle(_bundle()), "check_experiment_feasibility", {"proposal": {"control": "A", "treatment": "B"}})
         self.assertEqual(result["status"], "unavailable")
         self.assertIsNone(result["fits_budget"])
+
+    def test_creative_eligibility_tool_uses_injected_backend(self):
+        from agent.orchestrator import _tools
+        bundle = _bundle()
+        services = BackendServices(creative_eligibility=lambda current, ad_id, scope_id: {
+            "ad_id": ad_id, "scope_id": scope_id, "status": "review", "eligible": None, "checks": []
+        })
+        response = _tool(bundle, "check_creative_eligibility", {"ad_id": "ad_1", "scope_id": "scope_1"}, services=services)
+        self.assertEqual(response["status"], "review")
+        self.assertIn("check_creative_eligibility", {tool["function"]["name"] for tool in _tools()})
+        unavailable = _tool(bundle, "check_creative_eligibility", {"ad_id": "ad_1", "scope_id": "scope_1"},
+                            services=BackendServices(creative_eligibility=lambda *_: (_ for _ in ()).throw(RuntimeError())))
+        self.assertEqual(unavailable["status"], "unavailable")
+
+    def test_runtime_rate_and_repair_fields_match_r04_wrapper_contract(self):
+        config = ModelConfig.from_env({"MARKETING_AGENT_RATE_LIMIT_RPS": "2.5", "MARKETING_AGENT_REPAIR_LIMIT": "0"})
+        self.assertEqual(config.rate_limit_rps, 2.5)
+        self.assertEqual(config.repair_limit, 0)
 
     def test_precomputed_backend_feasibility_is_promoted_and_not_reestimated(self):
         bundle = _bundle()
@@ -193,6 +213,15 @@ class ComparisonAndEvaluatorMutationTests(unittest.TestCase):
         result, verdict = evaluate_with_repair(bundle, invalid, None, lambda *_: proposal)
         self.assertEqual(result["allocations_json"], invalid["allocations_json"])
         self.assertEqual(verdict["verdict"], "needs_review")
+
+    def test_runtime_repair_limit_zero_skips_second_model_call(self):
+        from agent.model_client import MockModelClient
+        bundle, plan = _bundle(), _plan()
+        model = MockModelClient([{"evidence_refs_json": [{"source_id": "invented"}], "rationale": "unsupported"}])
+        model.config = ModelConfig(repair_limit=0)
+        result = enrich_plan(bundle, plan, model)
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(result["evidence_refs_json"], plan["evidence_refs_json"])
 
     def test_mock_independent_review_must_return_verdict(self):
         class BadReview:
@@ -316,6 +345,45 @@ class PinnedWorkedSampleIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(accepted)
         invalid = dict(baseline); invalid["allocations_json"] = [{"ad_variant_id": "invented", "scope": {"scope_id": "invented"}, "allocation_usd": 1}]
         self.assertIsNone(validate_complete_plan(bundle, invalid, services))
+
+    def test_completed_a_r04_service_builder_and_reporting_contract(self):
+        from backend.repository import build_case_bundle
+        from optimization.optimizer import plan_budget
+        from evaluation.pipeline import build_backend_services
+        from evaluation.reporting import evaluate_case
+        services = build_backend_services()
+        for name in ("candidate_metrics", "comparison_metrics", "comparison_validity", "video_windows",
+                     "creative_eligibility", "experiment_feasibility", "plan_validator"):
+            self.assertTrue(callable(getattr(services, name)), name)
+        bundle = build_case_bundle("case_01", DATASET)
+        adapted = adapt_backend_bundle(bundle, services)
+        self.assertEqual(adapted["backend_capabilities"]["comparison_validity_facts"], "injected_backend_service")
+        self.assertTrue(adapted["comparison_validity"])
+        self.assertIsInstance(adapted["video_windows"], list)
+        baseline = plan_budget(bundle)
+        verdict = evaluate_case(bundle, baseline)
+        comparison_check = next(row for row in verdict["checks"] if row["name"] == "comparison_and_causal_validity")
+        self.assertEqual(comparison_check["status"], "pass")
+        self.assertIn("comparison_reference_grounded", {row["name"] for row in verdict["reasoning"]["checks"]})
+        self.assertIsNotNone(validate_complete_plan(bundle, baseline, services))
+        invalid = dict(baseline)
+        invalid["allocations_json"] = [{"ad_variant_id": "fabricated-ad", "scope": {"scope_id": "fabricated-scope"}, "allocation_usd": 1}]
+        self.assertIsNone(validate_complete_plan(bundle, invalid, services))
+
+    def test_a_r04_experiment_quote_receives_rollout_baseline(self):
+        from backend.repository import build_case_bundle
+        from optimization.optimizer import plan_budget
+        from evaluation.pipeline import build_backend_services
+        bundle = build_case_bundle("case_138", DATASET)
+        services = build_backend_services()
+        baseline = plan_budget(bundle)
+        result = _tool(bundle, "check_experiment_feasibility", {"proposal": {"control": "current", "treatment": "one edit"}}, services=services, rollout_plan=baseline)
+        self.assertEqual(result["status"], "evaluated")
+        facts = result["backend_result"]
+        expected_spend = sum(row["allocation_usd"] for row in baseline["allocations_json"])
+        self.assertEqual(facts["rollout_spend_usd"], expected_spend)
+        self.assertIn("one_time_fee_usd", facts)
+        self.assertIn("fits_deadline", facts)
 
     @unittest.skipUnless(os.environ.get("MARKETING_AGENT_FFMPEG"), "portable FFmpeg binary not configured")
     def test_configured_ffmpeg_decodes_real_frames_with_pts_and_dimensions(self):

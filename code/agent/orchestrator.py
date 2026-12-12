@@ -38,7 +38,7 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
     if used>=MAX_TOOL_CALLS:
      value={"error":"tool-call budget exhausted"}
     else:
-     args=c.get("arguments",{}); value=_tool(bundle,c.get("name",""),args,model_client,services); used+=1
+     args=c.get("arguments",{}); value=_tool(bundle,c.get("name",""),args,model_client,services,rollout_plan=plan); used+=1
     trace.record("tool_call",name=c.get("name"),arguments=args,result=value)
     if isinstance(value,Mapping) and isinstance(value.get("observation"),Mapping):
      inspected_ads.add(str(value.get("ad_id"))); inspected_results.append(dict(value)); trace.record("media_observation",ad_id=value.get("ad_id"),media_path=value.get("media_path"),media_type=value.get("media_type"),observation=value.get("observation"))
@@ -78,7 +78,7 @@ def enrich_plan(bundle:Mapping[str,Any],base_plan:Mapping[str,Any],model_client:
 def _tools():
  defs=[("get_evidence_section","Fetch an allow-listed case section",{"section":{"type":"string","enum":["request","brief","scopes","ads","deliveries","outcomes","secondary_metrics","ad_limits","ab_tests","video_segments","evidence_refs","data_quality","comparison_results","candidate_metrics"]},},["section"]),("get_candidate_metrics","Fetch deterministic ad/scope metrics and evidence IDs",{"ad_ids":{"type":"array","items":{"type":"string"}},"scope_ids":{"type":"array","items":{"type":"string"}}},[]),("get_creative_variants","Fetch known ad copy, CTA, media path and observations",{"ad_ids":{"type":"array","items":{"type":"string"}}},["ad_ids"]),("inspect_creative_asset","Inspect a catalog-linked local image/video; model cannot supply paths",{"ad_id":{"type":"string"},"asset_index":{"type":"integer","minimum":0},"delivery_id":{"type":"string"}},["ad_id"]),("check_creative_eligibility","Check whether a client creative can run in a case scope",{"ad_id":{"type":"string"},"scope_id":{"type":"string"}},["ad_id","scope_id"]),("analyze_comparison","Classify a known completed comparison; arm metrics are included only when a deterministic service supplied them",{"comparison_id":{"type":"string"}},["comparison_id"]),("check_experiment_feasibility","Check an experiment proposal with deterministic backend pricing/timing",{"proposal":{"type":"object"}},["proposal"]),("get_video_segments","Fetch segments for a delivery in this case",{"delivery_id":{"type":"string"}},["delivery_id"]),("get_evidence_records","Fetch known source records",{"source_ids":{"type":"array","items":{"type":"string"}}},["source_ids"])]
  return [{"type":"function","function":{"name":n,"description":d,"parameters":{"type":"object","properties":p,"required":req,"additionalProperties":False}}} for n,d,p,req in defs]
-def _tool(b,n,a,client=None,services=None):
+def _tool(b,n,a,client=None,services=None,*,rollout_plan=None):
  if not isinstance(a,Mapping): return {"error":"arguments must be object"}
  if n=="get_evidence_section": return b.get(a.get("section"),{"error":"section unavailable"}) if a.get("section") in {"request","brief","scopes","ads","deliveries","outcomes","secondary_metrics","ad_limits","ab_tests","video_segments","evidence_refs","data_quality","comparison_results","candidate_metrics"} else {"error":"unknown section"}
  if n=="get_candidate_metrics":
@@ -100,7 +100,12 @@ def _tool(b,n,a,client=None,services=None):
   proposal=a.get("proposal")
   if not isinstance(proposal,Mapping): return {"error":"proposal must be an object"}
   if callable(service):
-   try: return {"status":"evaluated","source":"injected_backend_service","backend_result":service(b,proposal)}
+   service_proposal=dict(proposal)
+   if isinstance(rollout_plan,Mapping):
+    for key in ("allocations_json","unallocated_budget_usd","decision_metrics_json"):
+     service_proposal[key]=copy.deepcopy(rollout_plan.get(key))
+    service_proposal["rollout_plan"]=copy.deepcopy(dict(rollout_plan))
+   try: return {"status":"evaluated","source":"injected_backend_service","backend_result":service(b,service_proposal)}
    except Exception as exc: return {"status":"unavailable","error":type(exc).__name__}
   precomputed=b.get("experiment_feasibility")
   if isinstance(precomputed,Mapping): return {"status":precomputed.get("status","backend_result_available"),"source":"precomputed_backend_bundle","backend_result":dict(precomputed),"note":"The deterministic backend computed feasibility for this case's current rollout baseline."}

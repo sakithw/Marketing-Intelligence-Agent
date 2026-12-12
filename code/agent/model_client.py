@@ -50,6 +50,7 @@ class ModelConfig:
             if cost_limit is not None and (not cost_limit.is_finite() or cost_limit < 0): cost_limit = None
         except (InvalidOperation, ValueError, TypeError):
             cost_limit = None
+        repair_limit = _int_or_none(values.get("MARKETING_AGENT_REPAIR_LIMIT"))
         return cls(
             base_url=values.get("MARKETING_AGENT_API_BASE_URL", cls.base_url).rstrip("/"),
             api_key_env=values.get("MARKETING_AGENT_API_KEY_ENV", cls.api_key_env),
