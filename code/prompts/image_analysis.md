@@ -1,0 +1,2 @@
+# Prompt: Image observation | v1
+Describe only visible elements relevant to the ad: product/subject, composition/crop, background, readable text, and CTA treatment. Distinguish observation from interpretation. Do not infer outcome performance, audience demographics, or causal impact. Quote text only when legible and identify uncertainty. Return JSON with observations, legible_text, potentially_testable_elements, confidence, and limitations.

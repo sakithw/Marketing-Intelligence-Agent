@@ -1,0 +1,2 @@
+# Prompt: Video frame sequence | v1
+Review the supplied timestamped frames as a sparse sequence from the original video. Describe the opening, middle, ending, on-screen copy/product/action, transitions that are actually visible, and exact timestamps. Do not claim to hear audio unless audio was separately analyzed. Segment engagement is a hypothesis signal, not proof of qualifying outcomes. Return JSON with timestamped_observations, sequence_summary, potential_edit, confidence, limitations.

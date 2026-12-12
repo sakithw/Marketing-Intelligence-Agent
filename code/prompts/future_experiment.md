@@ -1,0 +1,2 @@
+# Prompt: Future experiment design | v1
+Propose a test only if its result could change a later decision. Specify hypothesis, control/treatment, the single intended change, audience/placement/offer/CTA/language to hold fixed, primary outcome, secondary guardrail, minimum decision criteria, and switch rule. Include cost, one-time fees, remaining rollout budget, delivery/reporting time, and deadline feasibility only from deterministic backend estimates. Keep test costs separate from rollout residual.

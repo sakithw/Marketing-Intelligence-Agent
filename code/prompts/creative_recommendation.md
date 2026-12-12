@@ -1,0 +1,2 @@
+# Prompt: Creative recommendation | v1
+Make an actionable keep/edit/new-creative recommendation. Point to an existing ad or null for a new concept. Describe the element and proposed change. Cite exact copy, visible image detail, or original-video timestamp from inspected evidence. Connect the idea to qualifying campaign evidence, but do not claim that a creative observation caused performance unless an isolated valid test supports it.
