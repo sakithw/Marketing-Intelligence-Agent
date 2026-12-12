@@ -18,8 +18,15 @@ $OwnedPrefixes = @(
 )
 
 function Invoke-Git([string]$Repo, [string[]]$GitArgs) {
-    $output = & git -c "safe.directory=$Repo" -C $Repo @GitArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $previousAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & git -c "safe.directory=$Repo" -C $Repo @GitArgs 2>&1
+        $gitExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousAction
+    }
+    if ($gitExitCode -ne 0) {
         throw "git $($GitArgs -join ' ') failed in '$Repo': $output"
     }
     return $output
