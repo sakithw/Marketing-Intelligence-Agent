@@ -1,11 +1,14 @@
 [CmdletBinding()]
 param(
-    [string]$MainRepo = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
+    [string]$MainRepo,
     [string]$AgentBRepo = 'C:\Project\Other\Marketing-Agent-B',
     [string]$HandoffMarker = 'C:\Project\Other\Marketing-Agent-B-R03.ready.json'
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($MainRepo)) {
+    $MainRepo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+}
 $KnownRound02Commit = '91afd8665f15b94b396f791bd9c03ccde13f89c5'
 $ExpectedBaseCommit = $KnownRound02Commit
 $OwnedPrefixes = @(
