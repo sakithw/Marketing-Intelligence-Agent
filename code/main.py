@@ -111,6 +111,10 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
             errors.append("FREE_ONLY allows only gemini-3.8-flash for all tasks and requires fallback models to be disabled.")
         if config.rate_limit_rps <= 0:
             errors.append("Set MARKETING_AGENT_RATE_LIMIT_RPS to a positive value within this project's verified Free tier limit.")
+        if config.max_daily_requests <= 0:
+            errors.append("Set MARKETING_AGENT_MAX_DAILY_REQUESTS to an explicit remaining project-attempt ceiling from the current quota dashboard.")
+        if config.max_input_tokens_per_minute <= 0:
+            errors.append("Set MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE to the verified input TPM limit for this project and model.")
     try:
         capability_map = json.loads(values.get("MARKETING_AGENT_MODEL_CAPABILITIES", "{}"))
         if not isinstance(capability_map, dict):
@@ -128,10 +132,17 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         if not isinstance(reasoning_caps, dict) or not isinstance(vision_caps, dict):
             errors.append("Each model entry in MARKETING_AGENT_MODEL_CAPABILITIES must be a JSON object.")
             reasoning_caps, vision_caps = {}, {}
-        if reasoning_caps.get("tools") is False:
-            errors.append("The selected reasoning model is explicitly marked as not supporting tool calls.")
-        if vision_caps.get("vision") is False:
-            errors.append("The selected vision model is explicitly marked as not supporting image input.")
+        if config.free_only and reasoning_caps.get("tools") is not True:
+            errors.append("FREE_ONLY requires tools=true for the selected reasoning model.")
+        if config.free_only and reasoning_caps.get("json_mode") is not True:
+            errors.append("FREE_ONLY requires json_mode=true for the selected reasoning model.")
+        if config.free_only and vision_caps.get("vision") is not True:
+            errors.append("FREE_ONLY requires vision=true for the selected vision model.")
+        if not config.free_only:
+            if reasoning_caps.get("tools") is False:
+                errors.append("The selected reasoning model is explicitly marked as not supporting tool calls.")
+            if vision_caps.get("vision") is False:
+                errors.append("The selected vision model is explicitly marked as not supporting image input.")
     else:
         warnings.append("Model capabilities have not been declared or benchmark-verified in configuration.")
     cap_value = max_run_cost_usd if max_run_cost_usd is not None else config.max_cost_usd
@@ -178,6 +189,8 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         "max_tokens": config.max_tokens,
         "max_concurrency": config.max_concurrency,
         "rate_limit_rps": config.rate_limit_rps,
+        "max_daily_requests": config.max_daily_requests or None,
+        "max_input_tokens_per_minute": config.max_input_tokens_per_minute or None,
         "timeout_seconds": config.timeout_seconds,
         "retry_limit": config.retry_limit,
         "repair_limit": config.repair_limit,

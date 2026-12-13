@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-from agent.model_client import ModelClient,ModelConfig,ModelAPIError,ModelResponse,MockModelClient,GEMINI_FREE_MODEL,GEMINI_OPENAI_BASE_URL
+from agent.model_client import ModelClient,ModelConfig,ModelAPIError,ModelResponse,MockModelClient,GEMINI_FREE_MODEL,GEMINI_OPENAI_BASE_URL,_retry_after_seconds
 from agent.orchestrator import enrich_plan,set_allocation_validator,_tool
 from agent.trace import TraceRecorder
 from comparisons.analysis import analyze_comparison,classify_test_feasibility
@@ -59,6 +59,53 @@ class ModelClientTests(unittest.TestCase):
   c=ModelClient(config,opener=opener,sleeper=sleeps.append,jitter=lambda:0)
   with patch.dict(os.environ,{'T':'fake'}): r=c.complete([{'role':'user','content':'x'}])
   self.assertEqual(r.retry_count,1); self.assertEqual(len(sleeps),1)
+ def test_retry_attempts_respect_rps_and_daily_admission_ceiling(self):
+  now=[0.0]; sleeps=[]; call_times=[]
+  sequence=[urllib.error.HTTPError('https://x',503,'busy',{},io.BytesIO(b'{}')),Response(provider_payload())]
+  def sleeper(delay): sleeps.append(delay); now[0]+=delay
+  def opener(*a,**k):
+   call_times.append(now[0]); item=sequence.pop(0)
+   if isinstance(item,Exception): raise item
+   return item
+  config=ModelConfig(api_key_env='T',text_model='m',retry_limit=1,retry_base_seconds=.1,rate_limit_rps=2,max_daily_requests=2)
+  c=ModelClient(config,opener=opener,sleeper=sleeper,jitter=lambda:0,clock=lambda:now[0])
+  with patch.dict(os.environ,{'T':'fake'}): c.complete([])
+  self.assertEqual(len(call_times),2); self.assertGreaterEqual(call_times[1]-call_times[0],.5)
+  report=c.usage_report(); self.assertEqual(report['attempts_admitted'],2); self.assertEqual(report['max_daily_requests'],2)
+ def test_retry_after_accepts_http_date(self):
+  from datetime import datetime,timedelta,timezone
+  from email.utils import format_datetime
+  now=datetime(2026,12,13,tzinfo=timezone.utc)
+  value=format_datetime(now+timedelta(seconds=5),usegmt=True)
+  self.assertAlmostEqual(_retry_after_seconds(value,now=now),5.0)
+  self.assertEqual(_retry_after_seconds('not-a-date',now=now),None)
+ def test_input_tpm_window_reserves_and_releases_capacity(self):
+  now=[0.0]; sleeps=[]
+  def sleeper(delay): sleeps.append(delay); now[0]+=delay
+  body={'messages':[{'role':'user','content':'x'}]}
+  byte_count=len(json.dumps(body,ensure_ascii=False,default=str).encode('utf-8'))
+  c=ModelClient(ModelConfig(text_model='m',max_input_tokens_per_minute=byte_count),opener=lambda *a,**k:None,sleeper=sleeper,clock=lambda:now[0])
+  c._pace_attempt(body)
+  c._pace_attempt(body)
+  self.assertEqual(sleeps,[60.0]); self.assertEqual(c.usage_report()['input_token_quota_units_last_60s'],byte_count)
+  with self.assertRaisesRegex(ModelAPIError,'exceeds the configured input-token'):
+   c._pace_attempt({'messages':[{'role':'user','content':'x'*200}]})
+ def test_daily_attempt_ceiling_stops_retry_before_network(self):
+  calls=[]
+  error=urllib.error.HTTPError('https://x',503,'busy',{},io.BytesIO(b'{}'))
+  c=ModelClient(ModelConfig(api_key_env='T',text_model='m',retry_limit=2,max_daily_requests=1),opener=lambda *a,**k:(calls.append(1),(_ for _ in ()).throw(error))[1],sleeper=lambda _:None,jitter=lambda:0)
+  with patch.dict(os.environ,{'T':'fake'}):
+   with self.assertRaisesRegex(ModelAPIError,'daily provider-attempt ceiling'):
+    c.complete([])
+  self.assertEqual(len(calls),1); self.assertEqual(c.usage_report()['attempts_admitted'],1)
+ def test_quota_429_and_long_retry_after_stop_without_retry(self):
+  for message,header,expected in [('RESOURCE_EXHAUSTED: daily quota exceeded','1','quota exhaustion'),('temporary throttle','120','60-second retry wait')]:
+   calls=[]
+   error=urllib.error.HTTPError('https://x',429,'rate',{'Retry-After':header},io.BytesIO(json.dumps({'error':{'message':message}}).encode()))
+   c=ModelClient(ModelConfig(api_key_env='T',text_model='m',retry_limit=2),opener=lambda *a,**k:(calls.append(1),(_ for _ in ()).throw(error))[1],sleeper=lambda _:None)
+   with patch.dict(os.environ,{'T':'fake'}):
+    with self.assertRaisesRegex(ModelAPIError,expected): c.complete([])
+   self.assertEqual(len(calls),1)
   c=ModelClient(ModelConfig(api_key_env='T',text_model='m',retry_limit=0),opener=lambda *a,**k:(_ for _ in ()).throw(urllib.error.HTTPError('https://x',429,'rate',{},io.BytesIO(b'{}'))))
   with patch.dict(os.environ,{'T':'fake'}):
    with self.assertRaises(ModelAPIError): c.complete([])
@@ -95,22 +142,30 @@ class ModelClientTests(unittest.TestCase):
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'Free tier'):
     c.complete([])
-  confirmed_no_rate=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true'})
+  confirmed_no_rate=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1'})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'positive request rate'):
     ModelClient(confirmed_no_rate,opener=lambda *a,**k:self.fail('unbounded rate must not call network')).complete([])
-  confirmed=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_FALLBACK_MODEL':'paid-model'})
+  confirmed_no_tpm=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1'})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'input TPM ceiling'):
+    ModelClient(confirmed_no_tpm,opener=lambda *a,**k:self.fail('missing TPM ceiling must not call network')).complete([])
+  confirmed=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_FALLBACK_MODEL':'paid-model'})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'fallback'):
     ModelClient(confirmed,opener=lambda *a,**k:self.fail('fallback config must not call network')).complete([])
-  nonzero=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MODEL_PRICES':json.dumps({GEMINI_FREE_MODEL:[1,2]})})
+  nonzero=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_MODEL_PRICES':json.dumps({GEMINI_FREE_MODEL:[1,2]})})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'zero-price'):
     ModelClient(nonzero,opener=lambda *a,**k:self.fail('nonzero price must not call network')).complete([])
+  incompatible=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_MODEL_CAPABILITIES':json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':False,'vision':True}})})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'tools, JSON mode, and vision'):
+    ModelClient(incompatible,opener=lambda *a,**k:self.fail('incompatible capabilities must not call network')).complete([])
  def test_free_only_runtime_preflight_requires_confirmed_project_and_rate(self):
   unchecked=validate_runtime_config(ModelConfig.from_env({}),env={})
   self.assertFalse(unchecked['valid']); self.assertTrue(any('FREE_ONLY must be enabled' in error for error in unchecked['errors']))
-  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_COST_USD':'0.00','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13'}
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'10','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_MAX_COST_USD':'0.00','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13'}
   checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
   self.assertTrue(checked['valid'],checked['errors']); self.assertEqual(checked['network_calls_made'],0)
   self.assertEqual(checked['max_run_cost_usd'],'0.00')
@@ -118,23 +173,28 @@ class ModelClientTests(unittest.TestCase):
   env.pop('MARKETING_AGENT_FREE_TIER_CONFIRMED')
   checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
   self.assertFalse(checked['valid']); self.assertTrue(any('Free tier' in error for error in checked['errors']))
+  env['MARKETING_AGENT_FREE_TIER_CONFIRMED']='true'; env.pop('MARKETING_AGENT_MAX_DAILY_REQUESTS')
+  checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
+  self.assertFalse(checked['valid']); self.assertTrue(any('DAILY_REQUESTS' in error for error in checked['errors']))
  def test_gemini_endpoint_auth_and_structured_response(self):
   seen={}
   def opener(req,timeout):
    seen['url']=req.full_url; seen['auth']=req.get_header('Authorization'); seen['body']=json.loads(req.data); seen['timeout']=timeout
    return Response(provider_payload('{"ok":true}'))
-  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1'}
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'10','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000'}
   config=ModelConfig.from_env(env); c=ModelClient(config,opener=opener)
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}): result=c.complete_json([{'role':'user','content':'Return JSON with ok true'}])
   obj,response=result
   self.assertEqual(obj,{'ok':True}); self.assertEqual(seen['url'],GEMINI_OPENAI_BASE_URL+'/chat/completions')
   self.assertEqual(seen['auth'],'Bearer private-test-placeholder'); self.assertEqual(seen['body']['model'],GEMINI_FREE_MODEL)
   self.assertNotIn('private-test-placeholder',json.dumps(c.usage_report()))
-  self.assertEqual(response.estimated_cost_usd,'0')
+  self.assertIsNone(response.estimated_cost_usd)
+  self.assertEqual(c.usage_report()['cost_basis'],'configured_free_tier_price_assumption')
+  self.assertIsNone(c.usage_report()['actual_billing_cost_usd'])
  def test_gemini_unauthorized_error_is_sanitized_and_counted(self):
   key='private-test-placeholder'
   error=urllib.error.HTTPError('https://provider',401,'unauthorized',{},io.BytesIO(json.dumps({'error':{'message':'invalid '+key}}).encode()))
-  config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_RETRY_LIMIT':'0'})
+  config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_RETRY_LIMIT':'0'})
   client=ModelClient(config,opener=lambda *a,**k:(_ for _ in ()).throw(error))
   with patch.dict(os.environ,{'GEMINI_API_KEY':key}):
    with self.assertRaises(ModelAPIError) as caught: client.complete([])

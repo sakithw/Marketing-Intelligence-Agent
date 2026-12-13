@@ -16,7 +16,18 @@ Free tier and that its current quota permits the request. Then set
 `MARKETING_AGENT_FREE_TIER_CONFIRMED=true`. The runtime refuses the request
 without this explicit assertion. Set a positive
 `MARKETING_AGENT_RATE_LIMIT_RPS` no higher than the limit shown for that
-project. Keep billing disabled. Avoid paid-only grounding features.
+project and `MARKETING_AGENT_MAX_DAILY_REQUESTS` to a conservative ceiling
+within the remaining project quota. The client applies the RPS limit to each
+provider attempt, including retries, and stops when the configured attempt
+ceiling is reached. This in-process ceiling does not discover use by other
+processes or keys; confirm remaining quota in AI Studio before the run. Keep
+billing disabled. Avoid paid-only grounding features.
+
+Set `MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE` to the project's current
+input TPM limit. The client reserves UTF-8 prompt/tool payload bytes as a
+conservative token upper bound in a rolling 60-second local window, including retries. This
+can pause or reject an oversized request conservatively; it is not a shared
+project quota meter and cannot see other processes' usage.
 
 Free Tier data handling differs from paid service: Google states that Free Tier
 content may be used to improve its products. Do not send sensitive or
@@ -37,7 +48,10 @@ $env:MARKETING_AGENT_FREE_ONLY = 'true'
 $env:MARKETING_AGENT_FREE_TIER_CONFIRMED = 'true'
 $env:MARKETING_AGENT_MODEL_PRICES_SOURCE = 'https://ai.google.dev/gemini-api/docs/pricing'
 $env:MARKETING_AGENT_MODEL_PRICES_AS_OF = '2026-12-13'
+$env:MARKETING_AGENT_MAX_COST_USD = '0.00'
 if (-not $env:MARKETING_AGENT_RATE_LIMIT_RPS) { throw 'Set MARKETING_AGENT_RATE_LIMIT_RPS to the current project-verified Free Tier limit first.' }
+if (-not $env:MARKETING_AGENT_MAX_DAILY_REQUESTS) { throw 'Set MARKETING_AGENT_MAX_DAILY_REQUESTS to a conservative ceiling within the verified remaining project quota first.' }
+if (-not $env:MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE) { throw 'Set MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE to the current project/model input TPM limit first.' }
 python -B code\main.py --validate-config
 if ($LASTEXITCODE -ne 0) { throw 'Runtime preflight failed; no live test was started.' }
 python -B code\main.py --agent-case-id case_01 --report-dir .local\gemini-free-pilot --max-run-cost-usd 0
@@ -57,11 +71,13 @@ the remaining unexplained difference after any explicitly reported reasoning
 tokens. Thus `12 + 7` with `total_tokens=93` records a delta of 74 and marks 74
 as unexplained unless the response includes a matching 74 reasoning tokens.
 An unexplained difference makes paid-model estimated cost unknown, so the
-cost guard uses its conservative reservation. In confirmed FREE_ONLY mode,
-estimated provider cost remains zero by the configured free-tier assertion;
-token counts are still recorded without alteration. Do not infer the cause
-from aggregate counts alone; retain a redacted response fixture if investigating
-an actual response. The adapter never stores authorization headers or keys.
+cost guard uses its conservative reservation. In FREE_ONLY mode the client
+does not label a configured zero-price assumption as estimated or actual
+billing cost; it reports the cost basis as a configured Free Tier assumption
+and leaves actual billing cost unavailable. Token counts are still recorded
+without alteration. Do not infer the cause from aggregate counts alone; retain
+a redacted response fixture if investigating an actual response. The adapter
+never stores authorization headers or keys.
 
 ## Sources
 

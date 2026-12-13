@@ -9,8 +9,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 
 
@@ -36,6 +38,8 @@ class ModelConfig:
     capabilities: Mapping[str, Mapping[str, bool]] = field(default_factory=dict)
     fallback_model: str = ""
     max_cost_usd: Decimal | None = None
+    max_daily_requests: int = 0
+    max_input_tokens_per_minute: int = 0
     free_only: bool = False
     free_tier_confirmed: bool = False
 
@@ -56,7 +60,10 @@ class ModelConfig:
         if not isinstance(capabilities, dict):
             capabilities = {}
         if free_only:
-            capabilities.setdefault(GEMINI_FREE_MODEL, {"tools": True, "json_mode": True, "vision": True})
+            defaults = {"tools": True, "json_mode": True, "vision": True}
+            supplied = capabilities.get(GEMINI_FREE_MODEL, {})
+            if isinstance(supplied, dict):
+                capabilities[GEMINI_FREE_MODEL] = {**defaults, **supplied}
             prices.setdefault(GEMINI_FREE_MODEL, (Decimal("0"), Decimal("0")))
         try:
             cost_limit = Decimal(values["MARKETING_AGENT_MAX_COST_USD"]) if values.get("MARKETING_AGENT_MAX_COST_USD") else None
@@ -81,6 +88,8 @@ class ModelConfig:
             capabilities=capabilities if isinstance(capabilities, dict) else {},
             fallback_model=values.get("MARKETING_AGENT_FALLBACK_MODEL", ""),
             max_cost_usd=cost_limit,
+            max_daily_requests=_nonnegative_int(values.get("MARKETING_AGENT_MAX_DAILY_REQUESTS"), 0),
+            max_input_tokens_per_minute=_nonnegative_int(values.get("MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE"), 0),
             free_only=free_only,
             free_tier_confirmed=_enabled(values.get("MARKETING_AGENT_FREE_TIER_CONFIRMED")),
         )
@@ -126,13 +135,15 @@ class ModelAPIError(RuntimeError):
 
 
 class ModelClient:
-    def __init__(self, config=None, *, opener=None, sleeper=time.sleep, jitter=random.random):
+    def __init__(self, config=None, *, opener=None, sleeper=time.sleep, jitter=random.random, clock=time.monotonic):
         self.config = config or ModelConfig.from_env()
         self.opener = opener or urllib.request.urlopen
-        self.sleep = sleeper; self.jitter = jitter
+        self.sleep = sleeper; self.jitter = jitter; self.clock = clock
         self.sem = threading.BoundedSemaphore(max(1, self.config.max_concurrency))
         self.lock = threading.Lock(); self.usage = []; self.requests = set()
         self._reserved_cost = Decimal(0); self._budget_spend = Decimal(0)
+        self._attempt_interval = 1.0 / self.config.rate_limit_rps if self.config.rate_limit_rps > 0 else 0.0
+        self._next_attempt = 0.0; self._attempt_count = 0; self._input_token_reservations = []
 
     def register_request(self, case_id):
         if case_id is not None:
@@ -156,6 +167,13 @@ class ModelClient:
             reservation = self._reserve_budget(selected_model, body, output_limit)
             while True:
                 retry_after = None
+                retry_status = None
+                try:
+                    self._pace_attempt(body)
+                except ModelAPIError as error:
+                    self._finish_budget(reservation, None)
+                    self._record_failure(case_id, task, selected_model, retries, start, None, "admission_limit")
+                    raise error
                 try:
                     with self.opener(request, timeout=self.config.timeout_seconds) as response:
                         payload = json.loads(response.read().decode("utf-8"))
@@ -172,8 +190,13 @@ class ModelClient:
                     return result
                 except urllib.error.HTTPError as error:
                     status = int(error.code); retryable = status == 429 or status >= 500
+                    retry_status = status
                     retry_after = error.headers.get("Retry-After") if error.headers else None
                     raw = error.read(); error.close(); message = _provider_error(raw, key)
+                    if status == 429 and re.search(r"quota|resource[_ -]?exhausted|daily limit|requests per day|tokens per minute", message, re.I):
+                        self._finish_budget(reservation, None)
+                        self._record_failure(case_id, task, selected_model, retries, start, status, "quota_exhausted")
+                        raise ModelAPIError("Provider reported quota exhaustion; retry stopped", status, False) from None
                     if not retryable or retries >= self.config.retry_limit:
                         self._finish_budget(reservation, None)
                         self._record_failure(case_id, task, selected_model, retries, start, status, "provider_http")
@@ -191,20 +214,30 @@ class ModelClient:
                     self._finish_budget(reservation, None)
                     self._record_failure(case_id, task, selected_model, retries, start, None, "provider_error_" + type(error).__name__)
                     raise ModelAPIError("Provider request failed: " + type(error).__name__) from None
-                try: delay = min(60.0, max(0.0, float(retry_after))) if retry_after else None
-                except (ValueError, TypeError): delay = None
+                delay = _retry_after_seconds(retry_after)
                 if delay is None: delay = self.config.retry_base_seconds * (2 ** retries) * (.75 + .5 * self.jitter())
-                self.sleep(min(60.0, delay)); retries += 1
+                if delay > 60.0:
+                    self._finish_budget(reservation, None)
+                    self._record_failure(case_id, task, selected_model, retries, start, retry_status, "retry_after_exceeds_wait")
+                    raise ModelAPIError("Provider Retry-After exceeds the local 60-second retry wait limit; retry stopped", retry_status, True) from None
+                self.sleep(max(0.0, delay)); retries += 1
 
     def complete_json(self, messages, **kwargs):
         result = self.complete(messages, response_format={"type": "json_object"}, **kwargs)
         return result.json_object(), result
 
     def usage_report(self):
-        with self.lock: rows = [dict(row) for row in self.usage]; request_count = len(self.requests); spend = self._budget_spend
+        with self.lock:
+            rows = [dict(row) for row in self.usage]
+            request_count = len(self.requests); spend = self._budget_spend; attempts = self._attempt_count
+            now = self.clock()
+            self._input_token_reservations = [(at, count) for at, count in self._input_token_reservations if now - at < 60.0]
+            input_reserved = sum(tokens for _, tokens in self._input_token_reservations)
         successful = [row for row in rows if not row.get("failed")]
         costs = [row["estimated_cost_usd"] for row in successful]
-        cost = str(sum((Decimal(value) for value in costs), Decimal(0))) if costs and all(value is not None for value in costs) else "0" if not costs else None
+        cost = (str(sum((Decimal(value) for value in costs), Decimal(0)))
+                if costs and all(value is not None for value in costs)
+                else None if self.config.free_only or costs else "0")
         by_model = {}
         for row in rows:
             model = row["model"]
@@ -239,7 +272,13 @@ class ModelClient:
                 "average_output_tokens_per_request": output_tokens / requests if output_tokens is not None and requests else None,
                 "estimated_cost_usd": cost, "estimated_cost_per_request_usd": str(Decimal(cost) / requests) if cost is not None and requests else None,
                 "budget_limit_usd": str(self.config.max_cost_usd) if self.config.max_cost_usd is not None else None,
-                "budget_spend_estimate_usd": str(spend)}
+                "budget_spend_estimate_usd": str(spend),
+                "attempts_admitted": attempts,
+                "max_daily_requests": self.config.max_daily_requests or None,
+                "max_input_tokens_per_minute": self.config.max_input_tokens_per_minute or None,
+                "input_token_quota_units_last_60s": input_reserved,
+                "cost_basis": "configured_free_tier_price_assumption" if self.config.free_only else "configured_provider_prices",
+                "actual_billing_cost_usd": None}
 
     def _url(self):
         base = self.config.base_url.rstrip("/")
@@ -254,11 +293,46 @@ class ModelClient:
             raise ModelAPIError("FREE_ONLY permits only gemini-3.8-flash and disables all model fallbacks; no request was sent")
         if not self.config.rate_limit_rps > 0:
             raise ModelAPIError("FREE_ONLY requires a project-verified positive request rate; no request was sent")
+        if self.config.max_daily_requests <= 0:
+            raise ModelAPIError("FREE_ONLY requires a project-verified daily request ceiling; no request was sent")
+        if self.config.max_input_tokens_per_minute <= 0:
+            raise ModelAPIError("FREE_ONLY requires a project-verified input TPM ceiling; no request was sent")
         prices = self.config.prices_per_million.get(GEMINI_FREE_MODEL)
         if prices is None or len(prices) != 2 or any(value != 0 for value in prices):
             raise ModelAPIError("FREE_ONLY requires the verified free-tier zero-price model entry; no request was sent")
         if self.config.model_for("text") != GEMINI_FREE_MODEL or self.config.model_for("reasoning") != GEMINI_FREE_MODEL or self.config.model_for("image") != GEMINI_FREE_MODEL:
             raise ModelAPIError("FREE_ONLY requires gemini-3.8-flash for text, reasoning, and image tasks; no request was sent")
+        capabilities = self.config.capabilities.get(GEMINI_FREE_MODEL, {})
+        if not isinstance(capabilities, Mapping) or any(capabilities.get(name) is not True for name in ("tools", "json_mode", "vision")):
+            raise ModelAPIError("FREE_ONLY requires verified tools, JSON mode, and vision capabilities; no request was sent")
+
+    def _pace_attempt(self, body):
+        # Prompt, tool declarations and response format are serialized as a
+        # conservative input-token reservation; provider usage remains authoritative.
+        input_payload = {key: body[key] for key in ("messages", "tools", "response_format") if key in body}
+        input_reservation = len(json.dumps(input_payload, ensure_ascii=False, default=str).encode("utf-8"))
+        token_limit = self.config.max_input_tokens_per_minute
+        if token_limit > 0 and input_reservation > token_limit:
+            raise ModelAPIError("Single request exceeds the configured input-token-per-minute ceiling; no request was sent")
+        while True:
+            with self.lock:
+                now = self.clock()
+                self._input_token_reservations = [(at, count) for at, count in self._input_token_reservations if now - at < 60.0]
+                if self.config.max_daily_requests > 0 and self._attempt_count >= self.config.max_daily_requests:
+                    raise ModelAPIError("Configured daily provider-attempt ceiling reached; no request was sent")
+                projected = sum(count for _, count in self._input_token_reservations) + input_reservation
+                token_delay = 0.0
+                if token_limit > 0 and projected > token_limit:
+                    token_delay = max(0.0, self._input_token_reservations[0][0] + 60.0 - now)
+                rate_delay = max(0.0, self._next_attempt - now)
+                delay = max(token_delay, rate_delay)
+                if delay <= 0:
+                    self._attempt_count += 1
+                    self._input_token_reservations.append((now, input_reservation))
+                    if self._attempt_interval:
+                        self._next_attempt = max(self._next_attempt, now) + self._attempt_interval
+                    return
+            self.sleep(delay)
 
     def _reserve_budget(self, model, body, max_tokens):
         limit = self.config.max_cost_usd
@@ -316,9 +390,10 @@ class ModelClient:
                 billable_output = output_tokens + reasoning_tokens
             else:
                 billable_output = None
-        cost = str((prices[0] * input_tokens + prices[1] * billable_output) / Decimal(1_000_000)) if prices and input_tokens is not None and billable_output is not None else None
+        cost = (str((prices[0] * input_tokens + prices[1] * billable_output) / Decimal(1_000_000))
+                if prices and input_tokens is not None and billable_output is not None else None)
         if self.config.free_only and prices == (Decimal("0"), Decimal("0")):
-            cost = "0"
+            cost = None
         return ModelResponse(str(content), calls, actual_model, input_tokens, output_tokens, cost,
                              round((time.monotonic() - start) * 1000), retries,
                              {"finish_reason": choice.get("finish_reason"), "provider_id": payload.get("id")},
@@ -357,6 +432,23 @@ def _nonnegative_int(value, default):
         return parsed if parsed >= 0 else default
     except (ValueError, TypeError):
         return default
+
+
+def _retry_after_seconds(value, *, now=None):
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (ValueError, TypeError):
+        pass
+    try:
+        retry_at = parsedate_to_datetime(str(value))
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        current = now or datetime.now(timezone.utc)
+        return max(0.0, (retry_at - current).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _enabled(value):

@@ -280,6 +280,8 @@ class CrossSubsystemTests(unittest.TestCase):
             "MARKETING_AGENT_MODEL_PRICES_SOURCE": "https://ai.google.dev/gemini-api/docs/pricing",
             "MARKETING_AGENT_MODEL_PRICES_AS_OF": "2026-12-13",
             "MARKETING_AGENT_MAX_COST_USD": "0.00",
+            "MARKETING_AGENT_MAX_DAILY_REQUESTS": "10",
+            "MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE": "5000",
             "MARKETING_AGENT_MAX_CONCURRENCY": "2",
             "MARKETING_AGENT_RATE_LIMIT_RPS": "1.5",
             "MARKETING_AGENT_REPAIR_LIMIT": "0",

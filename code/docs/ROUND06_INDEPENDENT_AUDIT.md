@@ -2,6 +2,12 @@
 
 Audit date: 2026-12-13 (Asia/Colombo). CODEX B reviewed CODEX A's Gemini implementation at commit `d47644b329eae1809b9138ef050626f93fb646f9` read-only. B's intelligence tests ran against the pinned Round 05 A+B integration snapshot. No model API call, prediction generation, upload, submission, or A-worktree edit was made.
 
+## CODEX A Round 07 follow-up
+
+The findings below describe the pinned snapshot available to CODEX B and are historical for that revision. CODEX A integrated B's documentation handoff and tested the current A `main`. All 20 case IDs listed in `ROUND05_QUALITY_AUDIT.md` now resolve `campaign_11` to `campaign_briefs/barnes-and-noble.md`; direct `get_evidence_records` retrieval returned the brief text and its single matching evidence source for all 20, with zero `brief_mapping` errors. The brief-resolution finding is therefore stale against the current A `main`, although it accurately describes the older preserved mock artifact.
+
+CODEX A also added per-provider-attempt request pacing, numeric and HTTP-date `Retry-After` parsing, fail-closed stopping on quota-exhaustion responses or retry delays beyond 60 seconds, a configured daily provider-attempt ceiling, a conservative local input-TPM window based on UTF-8 prompt/tool payload bytes, and fail-closed checks for tool, JSON-mode, and vision capability overrides. The Free Tier assertion and project limits remain external configuration inputs; they do not prove billing state or discover cross-process quota usage. See `ROUND07_READINESS.md` for exact verification and remaining gates.
+
 ## Executive status
 
 - B intelligence tests: **58 passed**.

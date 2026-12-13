@@ -50,7 +50,7 @@ Round 04's media inventory decoded 28/28 supplied MP4 files and extracted 84 ope
 
 ### What happened to the 20 rejected mock cases?
 
-All 20 rejected cases point to the same missing-brief warning for `campaign_11`. The Barnes & Noble brief exists, but A's brief filename normalization failed to match `Barnes & Noble` with `barnes-and-noble.md`. The evaluator correctly rejected recommendations built from a bundle with no brief; do not relax that safeguard. The generic mock response did not cause the backend lookup error and does not establish semantic quality. B also corrected a report check-name mismatch and backend interface gaps discovered during the Round 05 integration audit. See the [full case-by-case audit](ROUND05_QUALITY_AUDIT.md#rejected-mock-cases).
+The preserved Round 05 rejection report recorded a `brief_mapping` warning for `campaign_11`; that report described an earlier A revision. A's explicit campaign-ID resolver was subsequently integrated. Round 07 checked all 20 case IDs from the report against the current bundle builder and `get_evidence_records`: every case returned the Barnes & Noble brief, one matching campaign-brief evidence reference, and no `brief_mapping` error. The earlier mock/evaluator result remains a historical failure for its then-current bundle and should not be relabeled as a live AI-quality result. B also corrected a report check-name mismatch and backend interface gaps discovered during the Round 05 integration audit. See the [full case-by-case audit](ROUND05_QUALITY_AUDIT.md#rejected-mock-cases) and [Round 07 readiness verification](ROUND07_READINESS.md#barnes--noble-reconciliation).
 
 ### What are the main limitations?
 
@@ -109,7 +109,7 @@ No model credentials were detected by name in this audit environment; no API cal
 8. **What happens on model errors?** Bound timeouts, concurrency, retries, tool calls and repairs; redact errors; fail closed into review/error state on malformed output or exhausted quota. Ensure retry pacing and day quotas are enforced per provider attempt.
 9. **What evidence supports quality claims?** Explain exactly what was measured: media decode and image payload wiring; 58 offline intelligence tests; 97 combined pinned tests with one optional skip; 37 worked-sample bundle/plan-shape checks. None establishes live semantic quality or model benchmark ranking.
 10. **How were AI coding tools used?** Explain code review, implementation/test drafting and documentation support. Cite the actual local commit/log and only export authentic completed traces. Do not claim the A-cwd rollout files are B-checkout traces.
-11. **What remains incomplete?** The Round 05 brief lookup defect, absent 302/198 artifact, no verified production FFmpeg install, no live model benchmark, no real scored outputs or reports, empty live submission slots, and unresolved B rollout attribution.
+11. **What remains incomplete?** The 302/198 case-level artifact is still absent; no verified production FFmpeg, live model benchmark, or real scored outputs/reports exist; live submission slots are empty; and B rollout attribution remains unresolved.
 
 ## Round 06 reproducibility commands
 
