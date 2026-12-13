@@ -77,7 +77,7 @@ A's current readiness report says predictions/output and archives are absent and
 
 ## Trace attribution
 
-Metadata-only scan found four candidate rollouts on Dec 13 with recorded CWD equal to A's checkout, not B. This current audit rollout also records A's CWD. A separate portfolio-CWD rollout is unrelated. No B-CWD rollout was verified, copied, renamed, or exported. Do not claim B session attribution absent matching metadata. Export only completed sessions after closure and review staged copies for secrets/private data; preserve originals.
+Metadata-only scan found four candidate rollouts on Dec 13 with recorded CWD equal to A's checkout, not B. This current audit rollout also records A's CWD. A separate portfolio-CWD rollout is unrelated. No B-CWD rollout was verified, copied, renamed, or exported. Do not claim B session attribution absent matching metadata. This turn is recorded in B checkout `log.txt`; the canonical A checkout log was intentionally not changed because A was read-only. A must integrate the authentic B log entry into the primary transcript without reconstructing or overwriting prior entries. Export only completed sessions after closure and review staged copies for secrets/private data; preserve originals.
 
 ## Tests and quality boundary
 
@@ -95,7 +95,7 @@ Metadata-only scan found four candidate rollouts on Dec 13 with recorded CWD equ
 4. Keep campaign_11 ID resolution and 20-case regression; no duplicate change from B.
 5. Preserve real per-case verdicts, 500 scored traces, token report and numerical checks separately; do not describe mock PASS as AI quality.
 6. Generate all output through the API, assemble fresh archives under 50 MiB, inspect every archive member, and satisfy live required slots. No files had been uploaded at audit time.
-7. Resolve authentic trace attribution and include all relevant coding/review assistants; do not relabel A-CWD rollouts as B.
+7. Resolve authentic trace attribution and include all relevant coding/review assistants; do not relabel A-CWD rollouts as B. Integrate B `log.txt`'s actual Round 07 entry into the canonical primary log before transcript packaging.
 
 ## Risks and unresolved questions
 

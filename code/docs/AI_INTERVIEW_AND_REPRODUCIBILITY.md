@@ -129,6 +129,6 @@ For the established combined baseline, run `python -B code\tests\run_all.py` fro
 - Exact output header: `case_id,allocations_json,unallocated_budget_usd,decision_metrics_json,creative_recommendations_json,comparisons_json,evidence_refs_json,rationale`.
 - Live read-only submission status: three required slots (`code-zip`, `output-csv`, `chat-transcript`), each 50 MiB; no files uploaded at audit time.
 - B's Round 07 suite: 58 passed against current A snapshot. A's suite: 106 passed, one optional skip; worked samples: 37 allocations and 270 metric rows matched; numerical baseline: 500/500. None is a live model benchmark.
-- No rollout with CWD matching B was verified. Do not relabel A-CWD exports. Full findings: [Round 07 independent audit](ROUND07_INDEPENDENT_AUDIT.md).
+- No rollout with CWD matching B was verified. This turn is logged in B?s checkout; A?s primary log was left untouched and needs an authentic entry integration before transcript packaging. Do not relabel A-CWD exports. Full findings: [Round 07 independent audit](ROUND07_INDEPENDENT_AUDIT.md).
 
 - Capability caveat: in current A, absent capability overrides default to true. Treat this as an A follow-up and require capability declaration/verification before live use.
