@@ -4,7 +4,7 @@ Date: 2026-12-13 (Asia/Colombo)
 
 ## Scope
 
-CODEX B inspected current A `main` HEAD `2e6c3c83f7fabfcd1074af2ebf6e2dc78a7a399f` read-only and ran checks against an isolated snapshot. B began at `bad63d1a3697899bebaf679efee67c47d7ac9a05`. No A files were changed. No provider calls, predictions, uploads, submissions, or pushes were made.
+CODEX B inspected current A `main` HEAD `b5356c71d46ef7b998ae1c36988f67fb66f141d9` read-only and ran checks against an isolated snapshot. B began at `bad63d1a3697899bebaf679efee67c47d7ac9a05`. No A files were changed. No provider calls, predictions, uploads, submissions, or pushes were made.
 
 ## Marketing objectives and quality requirements
 
@@ -32,7 +32,7 @@ All 20 resolved to `campaign_briefs/barnes-and-noble.md`; brief content and camp
 
 Source reviewed: A `code/agent/model_client.py` at current HEAD and `code/docs/ROUND06_READINESS.md`.
 
-The configured client uses Google's OpenAI-compatible endpoint; free-only pins text, reasoning and image tasks to `gemini-3.8-flash`, blocks fallbacks, and requires an exact endpoint/key-variable/model configuration, operator-set free-tier confirmation, positive RPS, daily-attempt and input-TPM ceilings, zero-price configuration, and explicit `tools`, `json_mode`, and `vision` capability flags. It constructs OpenAI-style tool calls and JSON object mode when enabled, and parses tool calls and usage metadata.
+The configured client uses Google's OpenAI-compatible endpoint; free-only pins text, reasoning and image tasks to `gemini-3.8-flash`, blocks fallbacks, and requires an exact endpoint/key-variable/model configuration, operator-set free-tier confirmation, positive RPS, daily-attempt and input-TPM ceilings, zero-price configuration, and `tools`, `json_mode`, and `vision` capability values. However, `ModelConfig.from_env` silently defaults all three values to `True` when none are supplied, so the enforcement check is not independent evidence of model capability; a caller can accidentally satisfy it by omission. It rejects explicit false overrides, but the current regression test does not establish rejection of missing capability declarations. A should require separately verified positive capabilities (or clearly label the defaults as unverified) before live multimodal/tool use. It constructs OpenAI-style tool calls and JSON object mode when enabled, and parses tool calls and usage metadata.
 
 Round 06 concerns about pacing and retry parsing are resolved in this HEAD: each provider attempt (including retries) is paced; numeric and HTTP-date `Retry-After` values are parsed; waits beyond the allowed retry horizon stop instead of retrying early; recognized quota-exhaustion errors stop retries. Capability flags are checked in free-only mode. The usage report retains input/output/reported-total/reasoning/delta data and represents unknown costs as unknown rather than asserting that local zero prices prove no bill. These observations are source review only, not a provider test.
 
@@ -40,7 +40,7 @@ Actionable limits:
 
 - Free-tier confirmation, endpoint/model allow-list, RPS, daily request-attempt and TPM ceilings are configuration assertions. They do not query or authenticate the Google project's billing state or quota. Verify billing is disabled and current model/project limits in the exact AI Studio project before A's separately authorized run; do not treat local zero pricing as a billing guard.
 - Input TPM admission uses serialized request byte length as a conservative token proxy, not Google's tokenizer or quota response. Validate configured limits against the current project quota and observed provider usage. Daily cap counts provider attempts (including retries), which is conservative.
-- Capability flags and request construction do not prove the deployed model/account accepts the exact tool schemas, JSON mode, image payload, or video-frame workload. Verify in A's authorized bounded Free Tier pilot only.
+- The capability gate has a specific gap: absent `MARKETING_AGENT_MODEL_CAPABILITIES` silently becomes all-true for the pinned model; explicit false values fail, but absent values pass. Fix the default/validation semantics and add a no-capability-declaration preflight test. Capability flags and request construction also do not prove the deployed model/account accepts the exact tool schemas, JSON mode, image payload, or video-frame workload. Verify in A's authorized bounded Free Tier pilot only.
 - Earlier usage reported input 12 + output 7 against total 93 (74 tokens unexplained). No corresponding raw provider response was found in B; preserve the discrepancy unless a genuine record reconciles it.
 - Do not claim real token/cost quality until a full run's per-call usage, retries, failures, model IDs, and reports reconcile. No API benchmark or provider call occurred in this audit.
 
@@ -82,7 +82,7 @@ Metadata-only scan found four candidate rollouts on Dec 13 with recorded CWD equ
 ## Tests and quality boundary
 
 - Campaign_11: 20/20 bundle checks passed for explicit mapping, correct content/IDs, source reference, and cutoff.
-- A isolated current snapshot: 106 tests passed, 1 optional Pillow skip; 37 samples had 37 allocation and 270 metric matches; 500 numerical baseline cases passed.
+- A isolated current snapshot: 111 tests passed, 1 optional Pillow skip (with FFmpeg 9.1 paths configured); 37 samples had 37 allocation and 270 metric matches; 500 numerical baseline cases passed.
 - B against current A snapshot: 58 intelligence tests passed with verified FFmpeg 9.1.
 - Direct media checks: representative portrait/landscape decode, timestamp/window and JPEG checks; missing asset fail-closed. No audio, rotation-tag, or model analysis test.
 - No Gemini/provider calls or paid expenditure; no production benchmark.
@@ -90,7 +90,7 @@ Metadata-only scan found four candidate rollouts on Dec 13 with recorded CWD equ
 ## Follow-up for CODEX A
 
 1. Before the live run, confirm the exact key's project is on Free Tier with billing disabled and verify current model/project RPM, TPM, RPD and full-run call volume including retries/repair/media. No paid fallback.
-2. In the authorized bounded pilot, verify model availability, real tool calling, JSON response mode, and actual image/video-frame payload handling. Record failures and exact model/version; keep all safeguards.
+2. Make free-only capability validation fail closed when the tool/JSON/vision declarations are absent; add an offline regression for absent declarations. Then, in the authorized bounded pilot, verify model availability, real tool calling, JSON response mode, and actual image/video-frame payload handling. Record failures and exact model/version; keep all safeguards.
 3. Preserve and explain the 74-token discrepancy or label it unexplained; cost stays unknown absent verified provider accounting.
 4. Keep campaign_11 ID resolution and 20-case regression; no duplicate change from B.
 5. Preserve real per-case verdicts, 500 scored traces, token report and numerical checks separately; do not describe mock PASS as AI quality.
@@ -100,7 +100,7 @@ Metadata-only scan found four candidate rollouts on Dec 13 with recorded CWD equ
 ## Risks and unresolved questions
 
 - Which project/account-specific quotas and billing state apply to the configured Gemini key? Does the daily cap include enough budget for the complete run and retries?
-- Does the current model/account accept the actual function, JSON and multimodal message shapes? This audit made no provider calls.
+- Does the current model/account accept the actual function, JSON and multimodal message shapes, and will free-only capability validation require an explicit verified declaration rather than silently defaulting to true? This audit made no provider calls.
 - Is there a raw provider response that explains the 74-token delta?
 - Where is the per-case report matching 302/198? Current preserved mock artifacts produce a distinct 336/164 run and cannot be combined.
 - Output, per-case evaluation, usage report, archive, and genuine B-CWD trace are not verified/present in live submission.
