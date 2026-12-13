@@ -105,6 +105,8 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         from agent.model_client import GEMINI_FREE_MODEL, GEMINI_OPENAI_BASE_URL
         if not config.free_tier_confirmed:
             errors.append("FREE_ONLY requires MARKETING_AGENT_FREE_TIER_CONFIRMED=true after confirming the Google AI Studio project is on Free tier; no provider call is allowed otherwise.")
+        if not config.gemini_project_id or not config.gemini_key_project_confirmed:
+            errors.append("Set MARKETING_AGENT_GEMINI_PROJECT_ID and MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED=true only after verifying GEMINI_API_KEY belongs to that exact AI Studio project.")
         if config.base_url.rstrip("/") != GEMINI_OPENAI_BASE_URL or config.api_key_env != "GEMINI_API_KEY":
             errors.append("FREE_ONLY allows only the Gemini OpenAI-compatible endpoint and GEMINI_API_KEY.")
         if any(model != GEMINI_FREE_MODEL for model in (config.text_model, config.reasoning_model, config.vision_model)) or config.fallback_model:
@@ -124,6 +126,8 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         errors.append("MARKETING_AGENT_MODEL_CAPABILITIES must be a JSON object keyed by model name.")
     if config.free_only and not capability_map:
         capability_map = dict(config.capabilities)
+    if config.free_only and not capability_map:
+        errors.append("FREE_ONLY requires explicit MARKETING_AGENT_MODEL_CAPABILITIES declarations for tools, json_mode, and vision.")
     reasoning_model = config.model_for("reasoning")
     vision_model = config.model_for("image")
     if capability_map:
@@ -186,6 +190,8 @@ def validate_runtime_config(config: ModelConfig | None = None, *, env=None, max_
         "endpoint": config.base_url,
         "models": {"text": config.text_model or None, "reasoning": reasoning_model or None, "vision": vision_model or None, "stronger_reasoning": config.reasoning_model or None, "fallback": config.fallback_model or None},
         "model_capabilities_declared": bool(capability_map),
+        "gemini_project_id_configured": bool(config.gemini_project_id),
+        "gemini_key_project_confirmed": config.gemini_key_project_confirmed,
         "max_tokens": config.max_tokens,
         "max_concurrency": config.max_concurrency,
         "rate_limit_rps": config.rate_limit_rps,

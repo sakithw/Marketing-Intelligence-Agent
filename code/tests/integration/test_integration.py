@@ -269,6 +269,8 @@ class CrossSubsystemTests(unittest.TestCase):
         env = {
             "MARKETING_AGENT_FREE_ONLY": "true",
             "MARKETING_AGENT_FREE_TIER_CONFIRMED": "true",
+            "MARKETING_AGENT_GEMINI_PROJECT_ID": "default-gemini-project",
+            "MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED": "true",
             "MARKETING_AGENT_API_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai/",
             "MARKETING_AGENT_API_KEY_ENV": "GEMINI_API_KEY",
             "GEMINI_API_KEY": "test-secret-must-not-appear",

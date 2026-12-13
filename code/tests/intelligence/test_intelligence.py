@@ -136,40 +136,62 @@ class ModelClientTests(unittest.TestCase):
   self.assertEqual(config.api_key_env,'GEMINI_API_KEY')
   self.assertEqual({config.text_model,config.reasoning_model,config.vision_model},{GEMINI_FREE_MODEL})
   self.assertEqual(config.prices_per_million[GEMINI_FREE_MODEL],(Decimal('0'),Decimal('0')))
+  self.assertFalse(config.supports(GEMINI_FREE_MODEL,'tools'))
+  self.assertFalse(config.supports(GEMINI_FREE_MODEL,'json_mode'))
+  self.assertFalse(config.supports(GEMINI_FREE_MODEL,'vision'))
  def test_free_only_fails_closed_before_network(self):
   config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1'})
   c=ModelClient(config,opener=lambda *a,**k:self.fail('unconfirmed free tier must not call network'))
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'Free tier'):
     c.complete([])
-  confirmed_no_rate=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1'})
+  confirmed_no_rate=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1'})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'positive request rate'):
     ModelClient(confirmed_no_rate,opener=lambda *a,**k:self.fail('unbounded rate must not call network')).complete([])
-  confirmed_no_tpm=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1'})
+  confirmed_no_tpm=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1'})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'input TPM ceiling'):
     ModelClient(confirmed_no_tpm,opener=lambda *a,**k:self.fail('missing TPM ceiling must not call network')).complete([])
-  confirmed=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_FALLBACK_MODEL':'paid-model'})
+  missing_project=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100'})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'exact Gemini project ID'):
+    ModelClient(missing_project,opener=lambda *a,**k:self.fail('unverified key/project association must not call network')).complete([])
+  missing_capabilities=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100'})
+  with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
+   with self.assertRaisesRegex(ModelAPIError,'tools, JSON mode, and vision'):
+    ModelClient(missing_capabilities,opener=lambda *a,**k:self.fail('missing capability declarations must not call network')).complete([])
+  confirmed=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_FALLBACK_MODEL':'paid-model'})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'fallback'):
     ModelClient(confirmed,opener=lambda *a,**k:self.fail('fallback config must not call network')).complete([])
-  nonzero=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_MODEL_PRICES':json.dumps({GEMINI_FREE_MODEL:[1,2]})})
+  nonzero=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_MODEL_PRICES':json.dumps({GEMINI_FREE_MODEL:[1,2]})})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'zero-price'):
     ModelClient(nonzero,opener=lambda *a,**k:self.fail('nonzero price must not call network')).complete([])
-  incompatible=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_MODEL_CAPABILITIES':json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':False,'vision':True}})})
+  incompatible=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'1','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'100','MARKETING_AGENT_MODEL_CAPABILITIES':json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':False,'vision':True}})})
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}):
    with self.assertRaisesRegex(ModelAPIError,'tools, JSON mode, and vision'):
     ModelClient(incompatible,opener=lambda *a,**k:self.fail('incompatible capabilities must not call network')).complete([])
  def test_free_only_runtime_preflight_requires_confirmed_project_and_rate(self):
   unchecked=validate_runtime_config(ModelConfig.from_env({}),env={})
   self.assertFalse(unchecked['valid']); self.assertTrue(any('FREE_ONLY must be enabled' in error for error in unchecked['errors']))
-  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'10','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_MAX_COST_USD':'0.00','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13'}
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','GEMINI_API_KEY':'private-test-placeholder','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'10','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_MAX_COST_USD':'0.00','MARKETING_AGENT_MODEL_PRICES_SOURCE':'https://ai.google.dev/gemini-api/docs/pricing','MARKETING_AGENT_MODEL_PRICES_AS_OF':'2026-12-13','MARKETING_AGENT_MODEL_CAPABILITIES':json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':True,'vision':True}})}
   checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
   self.assertTrue(checked['valid'],checked['errors']); self.assertEqual(checked['network_calls_made'],0)
   self.assertEqual(checked['max_run_cost_usd'],'0.00')
   self.assertNotIn('private-test-placeholder',json.dumps(checked))
+  env.pop('MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED')
+  checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
+  self.assertFalse(checked['valid']); self.assertTrue(any('GEMINI_PROJECT_ID' in error for error in checked['errors']))
+  env['MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED']='true'
+  env.pop('MARKETING_AGENT_MODEL_CAPABILITIES')
+  checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
+  self.assertFalse(checked['valid']); self.assertTrue(any('explicit MARKETING_AGENT_MODEL_CAPABILITIES' in error for error in checked['errors']))
+  env['MARKETING_AGENT_MODEL_CAPABILITIES']=json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':False,'vision':True}})
+  checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
+  self.assertFalse(checked['valid']); self.assertTrue(any('json_mode=true' in error for error in checked['errors']))
+  env['MARKETING_AGENT_MODEL_CAPABILITIES']=json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':True,'vision':True}})
   env.pop('MARKETING_AGENT_FREE_TIER_CONFIRMED')
   checked=validate_runtime_config(ModelConfig.from_env(env),env=env)
   self.assertFalse(checked['valid']); self.assertTrue(any('Free tier' in error for error in checked['errors']))
@@ -181,7 +203,7 @@ class ModelClientTests(unittest.TestCase):
   def opener(req,timeout):
    seen['url']=req.full_url; seen['auth']=req.get_header('Authorization'); seen['body']=json.loads(req.data); seen['timeout']=timeout
    return Response(provider_payload('{"ok":true}'))
-  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'10','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000'}
+  env={'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'10','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_MODEL_CAPABILITIES':json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':True,'vision':True}})}
   config=ModelConfig.from_env(env); c=ModelClient(config,opener=opener)
   with patch.dict(os.environ,{'GEMINI_API_KEY':'private-test-placeholder'}): result=c.complete_json([{'role':'user','content':'Return JSON with ok true'}])
   obj,response=result
@@ -194,7 +216,7 @@ class ModelClientTests(unittest.TestCase):
  def test_gemini_unauthorized_error_is_sanitized_and_counted(self):
   key='private-test-placeholder'
   error=urllib.error.HTTPError('https://provider',401,'unauthorized',{},io.BytesIO(json.dumps({'error':{'message':'invalid '+key}}).encode()))
-  config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_RETRY_LIMIT':'0'})
+  config=ModelConfig.from_env({'MARKETING_AGENT_FREE_ONLY':'true','MARKETING_AGENT_FREE_TIER_CONFIRMED':'true','MARKETING_AGENT_GEMINI_PROJECT_ID':'default-gemini-project','MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED':'true','MARKETING_AGENT_RATE_LIMIT_RPS':'0.1','MARKETING_AGENT_MAX_DAILY_REQUESTS':'1','MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE':'5000','MARKETING_AGENT_RETRY_LIMIT':'0','MARKETING_AGENT_MODEL_CAPABILITIES':json.dumps({GEMINI_FREE_MODEL:{'tools':True,'json_mode':True,'vision':True}})})
   client=ModelClient(config,opener=lambda *a,**k:(_ for _ in ()).throw(error))
   with patch.dict(os.environ,{'GEMINI_API_KEY':key}):
    with self.assertRaises(ModelAPIError) as caught: client.complete([])

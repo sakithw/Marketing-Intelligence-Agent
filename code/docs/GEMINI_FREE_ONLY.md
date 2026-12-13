@@ -6,6 +6,12 @@ chat completions endpoint, reads the credential from `GEMINI_API_KEY`, rejects
 fallbacks and rejects nonzero price overrides before sending a request. The
 agent's normal tool and evaluator workflow remains unchanged.
 
+In `FREE_ONLY`, tool calling, JSON mode, and vision support must each be
+explicitly declared `true` for the pinned model in
+`MARKETING_AGENT_MODEL_CAPABILITIES`. Missing declarations and explicit false
+values fail preflight and the client guard; public capability documentation or
+configuration does not replace the account-specific bounded pilot.
+
 ## Eligibility gate
 
 Google documents Gemini 3.8 Flash with free input/output pricing in its Free

@@ -40,8 +40,10 @@ class ModelConfig:
     max_cost_usd: Decimal | None = None
     max_daily_requests: int = 0
     max_input_tokens_per_minute: int = 0
+    gemini_project_id: str = ""
     free_only: bool = False
     free_tier_confirmed: bool = False
+    gemini_key_project_confirmed: bool = False
 
     @classmethod
     def from_env(cls, env=None):
@@ -60,10 +62,6 @@ class ModelConfig:
         if not isinstance(capabilities, dict):
             capabilities = {}
         if free_only:
-            defaults = {"tools": True, "json_mode": True, "vision": True}
-            supplied = capabilities.get(GEMINI_FREE_MODEL, {})
-            if isinstance(supplied, dict):
-                capabilities[GEMINI_FREE_MODEL] = {**defaults, **supplied}
             prices.setdefault(GEMINI_FREE_MODEL, (Decimal("0"), Decimal("0")))
         try:
             cost_limit = Decimal(values["MARKETING_AGENT_MAX_COST_USD"]) if values.get("MARKETING_AGENT_MAX_COST_USD") else None
@@ -90,8 +88,10 @@ class ModelConfig:
             max_cost_usd=cost_limit,
             max_daily_requests=_nonnegative_int(values.get("MARKETING_AGENT_MAX_DAILY_REQUESTS"), 0),
             max_input_tokens_per_minute=_nonnegative_int(values.get("MARKETING_AGENT_MAX_INPUT_TOKENS_PER_MINUTE"), 0),
+            gemini_project_id=str(values.get("MARKETING_AGENT_GEMINI_PROJECT_ID", "")).strip(),
             free_only=free_only,
             free_tier_confirmed=_enabled(values.get("MARKETING_AGENT_FREE_TIER_CONFIRMED")),
+            gemini_key_project_confirmed=_enabled(values.get("MARKETING_AGENT_GEMINI_KEY_PROJECT_CONFIRMED")),
         )
 
     def model_for(self, task):
@@ -100,7 +100,11 @@ class ModelConfig:
         return self.text_model or self.fallback_model
 
     def supports(self, model, capability, default=True):
-        return bool(self.capabilities.get(model, {}).get(capability, default))
+        fallback = False if self.free_only else default
+        model_capabilities = self.capabilities.get(model, {})
+        if not isinstance(model_capabilities, Mapping):
+            return bool(fallback)
+        return bool(model_capabilities.get(capability, fallback))
 
 
 @dataclass
@@ -287,6 +291,8 @@ class ModelClient:
     def _enforce_free_only(self, selected_model):
         if not self.config.free_tier_confirmed:
             raise ModelAPIError("FREE_ONLY requires confirmation that this Gemini API project is on the Free tier; no request was sent")
+        if not self.config.gemini_project_id or not self.config.gemini_key_project_confirmed:
+            raise ModelAPIError("FREE_ONLY requires the exact Gemini project ID and confirmation that GEMINI_API_KEY belongs to it; no request was sent")
         if self.config.base_url.rstrip("/") != GEMINI_OPENAI_BASE_URL or self.config.api_key_env != "GEMINI_API_KEY":
             raise ModelAPIError("FREE_ONLY permits only Google's Gemini OpenAI-compatible endpoint and GEMINI_API_KEY; no request was sent")
         if selected_model != GEMINI_FREE_MODEL or self.config.fallback_model:
